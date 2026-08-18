@@ -1,0 +1,272 @@
+{
+  "config": {
+    "max_features": 50000,
+    "ngram_range": [
+      1,
+      2
+    ],
+    "min_df": 2,
+    "sublinear_tf": true,
+    "C": 4.0,
+    "class_weight": "balanced",
+    "max_iter": 2000,
+    "seed": 42,
+    "eval_split": "test"
+  },
+  "n_train": 6682,
+  "n_eval": 1341,
+  "majority": {
+    "name": "Baseline A - majority class",
+    "summary": {
+      "f1_macro": 0.0,
+      "f1_micro": 0.0,
+      "hamming_loss": 0.03713646532438479,
+      "subset_accuracy": 0.6644295302013423
+    },
+    "per_label": [
+      {
+        "label": "Uncapped Liability",
+        "severity": "high",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 20,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 20
+      },
+      {
+        "label": "Liability Cap",
+        "severity": "high",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 88,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 88
+      },
+      {
+        "label": "Liquidated Damages",
+        "severity": "high",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 16,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 16
+      },
+      {
+        "label": "Auto-Renewal",
+        "severity": "high",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 28,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 28
+      },
+      {
+        "label": "Termination for Convenience",
+        "severity": "medium",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 34,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 34
+      },
+      {
+        "label": "Change of Control",
+        "severity": "medium",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 26,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 26
+      },
+      {
+        "label": "Anti-Assignment",
+        "severity": "medium",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 71,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 71
+      },
+      {
+        "label": "Non-Compete / Exclusivity",
+        "severity": "high",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 93,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 93
+      },
+      {
+        "label": "IP Ownership Transfer",
+        "severity": "high",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 53,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 53
+      },
+      {
+        "label": "Governing Law",
+        "severity": "low",
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 69,
+        "true_positives": 0,
+        "false_positives": 0,
+        "false_negatives": 69
+      }
+    ]
+  },
+  "tfidf_logreg": {
+    "name": "Baseline B - TF-IDF + logistic regression",
+    "summary": {
+      "f1_macro": 0.7053158014239763,
+      "f1_micro": 0.731948565776459,
+      "hamming_loss": 0.020208799403430275,
+      "subset_accuracy": 0.814317673378076,
+      "map_macro": 0.7676130692094376
+    },
+    "per_label": [
+      {
+        "label": "Uncapped Liability",
+        "severity": "high",
+        "precision": 0.5666666666666667,
+        "recall": 0.85,
+        "f1": 0.68,
+        "support": 20,
+        "true_positives": 17,
+        "false_positives": 13,
+        "false_negatives": 3,
+        "average_precision": 0.792461059423949
+      },
+      {
+        "label": "Liability Cap",
+        "severity": "high",
+        "precision": 0.7764705882352941,
+        "recall": 0.75,
+        "f1": 0.7630057803468208,
+        "support": 88,
+        "true_positives": 66,
+        "false_positives": 19,
+        "false_negatives": 22,
+        "average_precision": 0.866007351090331
+      },
+      {
+        "label": "Liquidated Damages",
+        "severity": "high",
+        "precision": 0.8333333333333334,
+        "recall": 0.625,
+        "f1": 0.7142857142857143,
+        "support": 16,
+        "true_positives": 10,
+        "false_positives": 2,
+        "false_negatives": 6,
+        "average_precision": 0.7395041760391026
+      },
+      {
+        "label": "Auto-Renewal",
+        "severity": "high",
+        "precision": 0.6363636363636364,
+        "recall": 0.75,
+        "f1": 0.6885245901639344,
+        "support": 28,
+        "true_positives": 21,
+        "false_positives": 12,
+        "false_negatives": 7,
+        "average_precision": 0.7620813586564265
+      },
+      {
+        "label": "Termination for Convenience",
+        "severity": "medium",
+        "precision": 0.6153846153846154,
+        "recall": 0.7058823529411765,
+        "f1": 0.6575342465753424,
+        "support": 34,
+        "true_positives": 24,
+        "false_positives": 15,
+        "false_negatives": 10,
+        "average_precision": 0.7456512384402039
+      },
+      {
+        "label": "Change of Control",
+        "severity": "medium",
+        "precision": 0.4444444444444444,
+        "recall": 0.6153846153846154,
+        "f1": 0.5161290322580645,
+        "support": 26,
+        "true_positives": 16,
+        "false_positives": 20,
+        "false_negatives": 10,
+        "average_precision": 0.5353023220641289
+      },
+      {
+        "label": "Anti-Assignment",
+        "severity": "medium",
+        "precision": 0.8,
+        "recall": 0.7887323943661971,
+        "f1": 0.7943262411347518,
+        "support": 71,
+        "true_positives": 56,
+        "false_positives": 14,
+        "false_negatives": 15,
+        "average_precision": 0.850756257271038
+      },
+      {
+        "label": "Non-Compete / Exclusivity",
+        "severity": "high",
+        "precision": 0.7078651685393258,
+        "recall": 0.6774193548387096,
+        "f1": 0.6923076923076923,
+        "support": 93,
+        "true_positives": 63,
+        "false_positives": 26,
+        "false_negatives": 30,
+        "average_precision": 0.7652676804469997
+      },
+      {
+        "label": "IP Ownership Transfer",
+        "severity": "high",
+        "precision": 0.5918367346938775,
+        "recall": 0.5471698113207547,
+        "f1": 0.5686274509803921,
+        "support": 53,
+        "true_positives": 29,
+        "false_positives": 20,
+        "false_negatives": 24,
+        "average_precision": 0.62349842134354
+      },
+      {
+        "label": "Governing Law",
+        "severity": "low",
+        "precision": 0.9714285714285714,
+        "recall": 0.9855072463768116,
+        "f1": 0.9784172661870504,
+        "support": 69,
+        "true_positives": 68,
+        "false_positives": 2,
+        "false_negatives": 1,
+        "average_precision": 0.9956008273186557
+      }
+    ],
+    "vocabulary_size": 50000
+  }
+}

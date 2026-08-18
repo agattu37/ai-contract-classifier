@@ -1,0 +1,16 @@
+# Pinned to the versions this project was built and tested against
+# (August 2026). Transformers 5.x removed a lot of v4 arguments, so a loose pin
+# here is how a working repo becomes a broken one.
+
+torch>=2.6,<3.0
+transformers>=5.0,<6.0
+peft>=0.17,<1.0
+datasets>=4.0,<6.0
+accelerate>=1.1,<2.0
+scikit-learn>=1.5,<2.0
+pandas>=2.2,<4.0
+numpy>=1.26,<3.0
+pyarrow>=15.0            # parquet writer for the processed splits
+matplotlib>=3.8,<4.0
+gradio>=5.0,<7.0         # app/app.py is written for the v5 and v6 APIs
+pytest>=8.0              # dev only

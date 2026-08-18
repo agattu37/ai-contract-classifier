@@ -1,0 +1,121 @@
+{
+  "result": {
+    "minutes_saved_per_contract": 35.42400000000001,
+    "hours_saved_per_year": 295.20000000000005,
+    "gross_annual_saving": 103320.00000000001,
+    "annual_cost": 3000.0,
+    "net_annual_saving": 100320.00000000001,
+    "payback_months": 0.3484320557491289,
+    "assumptions": {
+      "contracts_per_year": 500,
+      "minutes_manual_risk_scan": 90.0,
+      "blended_lawyer_hourly_cost": 350.0,
+      "clauses_per_contract": 82.0,
+      "flag_rate": 0.18,
+      "skim_efficiency": 0.6,
+      "model_recall": 0.8,
+      "cost_per_missed_clause": 0.0,
+      "engineering_setup_hours": 40.0,
+      "engineering_hourly_cost": 75.0,
+      "monthly_hosting_cost": 0.0
+    }
+  },
+  "sensitivity": [
+    {
+      "hourly_rate": 150.0,
+      "contracts_per_year": 100,
+      "hours_saved_per_year": 59.0,
+      "net_annual_saving": 5856.0
+    },
+    {
+      "hourly_rate": 150.0,
+      "contracts_per_year": 500,
+      "hours_saved_per_year": 295.2,
+      "net_annual_saving": 41280.0
+    },
+    {
+      "hourly_rate": 150.0,
+      "contracts_per_year": 1000,
+      "hours_saved_per_year": 590.4,
+      "net_annual_saving": 85560.0
+    },
+    {
+      "hourly_rate": 150.0,
+      "contracts_per_year": 5000,
+      "hours_saved_per_year": 2952.0,
+      "net_annual_saving": 439800.0
+    },
+    {
+      "hourly_rate": 250.0,
+      "contracts_per_year": 100,
+      "hours_saved_per_year": 59.0,
+      "net_annual_saving": 11760.0
+    },
+    {
+      "hourly_rate": 250.0,
+      "contracts_per_year": 500,
+      "hours_saved_per_year": 295.2,
+      "net_annual_saving": 70800.0
+    },
+    {
+      "hourly_rate": 250.0,
+      "contracts_per_year": 1000,
+      "hours_saved_per_year": 590.4,
+      "net_annual_saving": 144600.0
+    },
+    {
+      "hourly_rate": 250.0,
+      "contracts_per_year": 5000,
+      "hours_saved_per_year": 2952.0,
+      "net_annual_saving": 735000.0
+    },
+    {
+      "hourly_rate": 350.0,
+      "contracts_per_year": 100,
+      "hours_saved_per_year": 59.0,
+      "net_annual_saving": 17664.0
+    },
+    {
+      "hourly_rate": 350.0,
+      "contracts_per_year": 500,
+      "hours_saved_per_year": 295.2,
+      "net_annual_saving": 100320.0
+    },
+    {
+      "hourly_rate": 350.0,
+      "contracts_per_year": 1000,
+      "hours_saved_per_year": 590.4,
+      "net_annual_saving": 203640.0
+    },
+    {
+      "hourly_rate": 350.0,
+      "contracts_per_year": 5000,
+      "hours_saved_per_year": 2952.0,
+      "net_annual_saving": 1030200.0
+    },
+    {
+      "hourly_rate": 500.0,
+      "contracts_per_year": 100,
+      "hours_saved_per_year": 59.0,
+      "net_annual_saving": 26520.0
+    },
+    {
+      "hourly_rate": 500.0,
+      "contracts_per_year": 500,
+      "hours_saved_per_year": 295.2,
+      "net_annual_saving": 144600.0
+    },
+    {
+      "hourly_rate": 500.0,
+      "contracts_per_year": 1000,
+      "hours_saved_per_year": 590.4,
+      "net_annual_saving": 292200.0
+    },
+    {
+      "hourly_rate": 500.0,
+      "contracts_per_year": 5000,
+      "hours_saved_per_year": 2952.0,
+      "net_annual_saving": 1473000.0
+    }
+  ]
+}

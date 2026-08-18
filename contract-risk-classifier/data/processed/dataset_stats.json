@@ -1,0 +1,93 @@
+{
+  "config": {
+    "min_chars": 250,
+    "max_chars": 1400,
+    "min_span_coverage": 0.5,
+    "min_overlap_chars": 60,
+    "negative_ratio": 2.0,
+    "hard_negative_share": 0.5,
+    "test_size": 0.15,
+    "val_size": 0.15,
+    "seed": 42
+  },
+  "n_contracts": 510,
+  "n_chunks": 9441,
+  "chars_per_chunk_mean": 752.0556085160471,
+  "chars_per_chunk_p95": 1388.0,
+  "positive_chunks": 3164,
+  "multi_label_chunks": 356,
+  "label_counts": {
+    "Uncapped Liability": 154,
+    "Liability Cap": 589,
+    "Liquidated Damages": 111,
+    "Auto-Renewal": 220,
+    "Termination for Convenience": 229,
+    "Change of Control": 235,
+    "Anti-Assignment": 550,
+    "Non-Compete / Exclusivity": 631,
+    "IP Ownership Transfer": 356,
+    "Governing Law": 461
+  },
+  "imbalance_ratio": 5.684684684684685,
+  "raw_counts": {
+    "candidate_chunks": 41892,
+    "positive_chunks": 3164,
+    "hard_negative_chunks": 3713
+  },
+  "per_split": {
+    "test": {
+      "chunks": 1341,
+      "contracts": 70,
+      "positive_chunks": 450,
+      "multi_label_chunks": 46,
+      "label_counts": {
+        "Uncapped Liability": 20,
+        "Liability Cap": 88,
+        "Liquidated Damages": 16,
+        "Auto-Renewal": 28,
+        "Termination for Convenience": 34,
+        "Change of Control": 26,
+        "Anti-Assignment": 71,
+        "Non-Compete / Exclusivity": 93,
+        "IP Ownership Transfer": 53,
+        "Governing Law": 69
+      }
+    },
+    "train": {
+      "chunks": 6682,
+      "contracts": 327,
+      "positive_chunks": 2238,
+      "multi_label_chunks": 252,
+      "label_counts": {
+        "Uncapped Liability": 104,
+        "Liability Cap": 399,
+        "Liquidated Damages": 73,
+        "Auto-Renewal": 164,
+        "Termination for Convenience": 160,
+        "Change of Control": 177,
+        "Anti-Assignment": 406,
+        "Non-Compete / Exclusivity": 453,
+        "IP Ownership Transfer": 242,
+        "Governing Law": 321
+      }
+    },
+    "validation": {
+      "chunks": 1418,
+      "contracts": 70,
+      "positive_chunks": 476,
+      "multi_label_chunks": 58,
+      "label_counts": {
+        "Uncapped Liability": 30,
+        "Liability Cap": 102,
+        "Liquidated Damages": 22,
+        "Auto-Renewal": 28,
+        "Termination for Convenience": 35,
+        "Change of Control": 32,
+        "Anti-Assignment": 73,
+        "Non-Compete / Exclusivity": 85,
+        "IP Ownership Transfer": 61,
+        "Governing Law": 71
+      }
+    }
+  }
+}

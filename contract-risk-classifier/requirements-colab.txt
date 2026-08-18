@@ -1,0 +1,7 @@
+# Colab already ships torch, so leave it alone: reinstalling it wastes several
+# minutes of a session and occasionally breaks the CUDA build.
+transformers>=5.0,<6.0
+peft>=0.17,<1.0
+datasets>=4.0,<6.0
+accelerate>=1.1,<2.0
+gradio>=5.0,<7.0
