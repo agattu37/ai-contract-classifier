@@ -1,0 +1,506 @@
+name: Advanced Contract Risk Ensemble
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  advanced-ensemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      DATASET_RUN_ID: "52369387758"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: contract-risk-classifier/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "torch>=2.6,<3.0" \
+            --index-url https://download.pytorch.org/whl/cpu
+
+          python -m pip install -r requirements.txt
+
+          python -m pip install \
+            scipy \
+            scikit-learn \
+            pyarrow
+
+      - name: Download expanded dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/expanded
+
+          gh run download "$DATASET_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir data/expanded
+
+          echo "Expanded dataset downloaded."
+
+          ls -lh data/expanded
+
+      - name: Find trained LoRA adapter
+        id: training
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow train-evaluate.yml \
+            --branch main \
+            --status success \
+            --limit 100 \
+            --json databaseId,number,headSha \
+            --jq '.[] | select(.number == 3 and (.headSha | startswith("6b42e2e"))) | .databaseId')
+
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "Training run #3 was not found."
+            exit 1
+          fi
+
+          echo "Found training run #3."
+          echo "Training run ID: $RUN_ID"
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download existing LoRA adapter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRAINING_RUN_ID: ${{ steps.training.outputs.run_id }}
+        run: |
+          mkdir -p models/github-adapter
+
+          gh run download "$TRAINING_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name trained-lora-adapter \
+            --dir models/github-adapter
+
+          echo "LoRA adapter downloaded."
+
+          ls -lh models/github-adapter
+
+      - name: Verify dataset and model
+        run: |
+          python - <<'PY'
+          import json
+          import numpy as np
+
+          from pathlib import Path
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.metrics import labels_matrix
+
+          splits = load_splits("data/expanded")
+
+          expected = {
+              "train": 9241,
+              "validation": 1418,
+              "test": 1341,
+          }
+
+          contract_ids = {}
+
+          for name, count in expected.items():
+              df = splits[name]
+
+              assert len(df) == count, (
+                  f"Unexpected {name} size: {len(df)}"
+              )
+
+              assert not df["text"].isna().any()
+              assert not df["contract_id"].isna().any()
+
+              labels = labels_matrix(df)
+
+              assert labels.shape == (count, len(LABELS))
+              assert np.isin(labels, [0, 1]).all()
+
+              contract_ids[name] = set(
+                  df["contract_id"].astype(str)
+              )
+
+              print(
+                  f"{name}: {len(df):,} samples, "
+                  f"{len(contract_ids[name])} contracts"
+              )
+
+          for first, second in [
+              ("train", "validation"),
+              ("train", "test"),
+              ("validation", "test"),
+          ]:
+              assert contract_ids[first].isdisjoint(
+                  contract_ids[second]
+              ), f"Contract overlap: {first} and {second}"
+
+          assert sum(len(df) for df in splits.values()) == 12000
+
+          assert len(LABELS) == 10
+
+          adapter = Path("models/github-adapter")
+
+          assert (adapter / "adapter_config.json").is_file()
+          assert (adapter / "run_metadata.json").is_file()
+
+          assert (
+              (adapter / "adapter_model.safetensors").is_file()
+              or (adapter / "adapter_model.bin").is_file()
+          ), "Missing adapter weights"
+
+          metadata = json.loads(
+              (adapter / "run_metadata.json")
+              .read_text(encoding="utf-8")
+          )
+
+          assert metadata["labels"] == list(LABELS)
+
+          print("Dataset verified.")
+          print("Contract separation verified.")
+          print("LoRA adapter verified.")
+
+          print(
+              f"Trainable parameters: "
+              f"{metadata['trainable_parameters']:,}"
+          )
+
+          print(
+              f"Total parameters: "
+              f"{metadata['total_parameters']:,}"
+          )
+
+          print(
+              f"Trainable percentage: "
+              f"{metadata['trainable_pct']:.4f}%"
+          )
+          PY
+
+      - name: Record experiment environment
+        run: |
+          mkdir -p results/advanced-ensemble
+
+          python -m pip freeze \
+            > results/advanced-ensemble/requirements-run.txt
+
+      - name: Run advanced ensemble
+        run: |
+          python -u -m contract_risk.advanced_ensemble \
+            --data-dir data/expanded \
+            --adapter-dir models/github-adapter \
+            --output-dir results/advanced-ensemble \
+            --batch-size 16
+
+      - name: Verify ensemble results
+        run: |
+          python - <<'PY'
+          import json
+          import numpy as np
+
+          from pathlib import Path
+
+          directory = Path("results/advanced-ensemble")
+
+          required = [
+              "advanced_ensemble_results.json",
+              "advanced_ensemble_report.md",
+              "ensemble_config.json",
+              "advanced_validation_predictions.npz",
+          ]
+
+          for filename in required:
+              path = directory / filename
+
+              assert path.is_file(), f"Missing {filename}"
+              assert path.stat().st_size > 0
+
+              print(f"Verified {filename}")
+
+          results = json.loads(
+              (directory / "advanced_ensemble_results.json")
+              .read_text(encoding="utf-8")
+          )
+
+          assert results["training_samples"] == 9241
+          assert results["validation_samples"] == 1418
+          assert results["test_samples"] == 1341
+          assert results["risk_categories"] == 10
+          assert results["weight_combinations"] == 66
+
+          assert len(results["folds"]) == 5
+          assert len(results["weight_search"]) == 66
+          assert len(results["category_weights"]) == 10
+          assert len(results["category_thresholds"]) == 10
+          assert len(results["grouped_validation"]) == 7
+
+          global_weights = np.asarray(
+              results["global_weights"]
+          )
+
+          category_weights = np.asarray(
+              results["category_weights"]
+          )
+
+          assert global_weights.shape == (3,)
+          assert category_weights.shape == (10, 3)
+
+          assert np.isclose(global_weights.sum(), 1.0)
+
+          assert np.allclose(
+              category_weights.sum(axis=1),
+              1.0,
+          )
+
+          assert np.all(category_weights >= 0)
+          assert np.all(global_weights >= 0)
+
+          with np.load(
+              directory / "advanced_validation_predictions.npz",
+              allow_pickle=False,
+          ) as predictions:
+
+              for name in [
+                  "logistic_scores",
+                  "svm_scores",
+                  "lora_scores",
+                  "global_scores",
+                  "category_scores",
+              ]:
+                  values = predictions[name]
+
+                  assert values.shape == (1418, 10)
+                  assert np.isfinite(values).all()
+                  assert np.all(values >= 0)
+                  assert np.all(values <= 1)
+
+          for name, metrics in results["grouped_validation"].items():
+              for key in [
+                  "macro_f1",
+                  "micro_f1",
+                  "precision_macro",
+                  "recall_macro",
+              ]:
+                  assert 0 <= metrics[key] <= 1
+
+              print(
+                  f"{name}: "
+                  f"Macro F1={metrics['macro_f1']:.4f}, "
+                  f"Micro F1={metrics['micro_f1']:.4f}"
+              )
+
+          print("All ensemble verification checks passed.")
+          PY
+
+      - name: Generate GitHub evaluation summary
+        env:
+          TRAINING_RUN_ID: ${{ steps.training.outputs.run_id }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          from pathlib import Path
+
+          directory = Path("results/advanced-ensemble")
+
+          results = json.loads(
+              (directory / "advanced_ensemble_results.json")
+              .read_text(encoding="utf-8")
+          )
+
+          metadata = json.loads(
+              Path("models/github-adapter/run_metadata.json")
+              .read_text(encoding="utf-8")
+          )
+
+          selected = results["selected_strategy"]
+
+          best = results["grouped_validation"][selected]
+
+          calibration = results["calibration"][selected]
+
+          report = (
+              directory / "advanced_ensemble_report.md"
+          ).read_text(encoding="utf-8")
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as f:
+
+              f.write("# Advanced Contract Risk Classifier\n\n")
+
+              f.write("## Experiment overview\n\n")
+
+              f.write("| Setting | Value |\n")
+              f.write("|---|---:|\n")
+
+              f.write("| Dataset samples | 12,000 |\n")
+              f.write("| Linear model training samples | 9,241 |\n")
+              f.write("| LoRA training samples | 6,682 |\n")
+              f.write("| Validation samples | 1,418 |\n")
+              f.write("| Reserved test samples | 1,341 |\n")
+              f.write("| Risk categories | 10 |\n")
+              f.write("| Available classifiers | 3 |\n")
+              f.write("| Weight combinations | 66 |\n")
+              f.write("| Validation folds | 5 |\n")
+              f.write("| LoRA training run | #3 |\n")
+
+              f.write(
+                  f"| Trainable parameters | "
+                  f"{metadata['trainable_parameters']:,} |\n"
+              )
+
+              f.write(
+                  f"| Total parameters | "
+                  f"{metadata['total_parameters']:,} |\n"
+              )
+
+              f.write(
+                  f"| Trainable percentage | "
+                  f"{metadata['trainable_pct']:.4f}% |\n"
+              )
+
+              f.write("\n## Selected strategy\n\n")
+
+              f.write(f"**{selected}**\n\n")
+
+              f.write("## Performance comparison\n\n")
+
+              f.write(
+                  "| Metric | Grouped validation "
+                  "| Full validation calibration |\n"
+              )
+
+              f.write("|---|---:|---:|\n")
+
+              metrics = [
+                  ("Macro F1", "macro_f1"),
+                  ("Micro F1", "micro_f1"),
+                  ("Precision", "precision_macro"),
+                  ("Recall", "recall_macro"),
+              ]
+
+              for title, key in metrics:
+                  f.write(
+                      f"| {title} "
+                      f"| {best[key] * 100:.2f}% "
+                      f"| {calibration[key] * 100:.2f}% |\n"
+                  )
+
+              f.write(
+                  f"| False positives "
+                  f"| {best['false_positives']} "
+                  f"| {calibration['false_positives']} |\n"
+              )
+
+              f.write(
+                  f"| False negatives "
+                  f"| {best['false_negatives']} "
+                  f"| {calibration['false_negatives']} |\n"
+              )
+
+              f.write("\n## Ranked validation strategies\n\n")
+
+              f.write(
+                  "| Rank | Strategy | Macro F1 | "
+                  "Micro F1 | Precision | Recall |\n"
+              )
+
+              f.write("|---:|---|---:|---:|---:|---:|\n")
+
+              ranked = sorted(
+                  results["grouped_validation"].items(),
+                  key=lambda item: item[1]["macro_f1"],
+                  reverse=True,
+              )
+
+              for rank, (name, metrics) in enumerate(
+                  ranked,
+                  start=1,
+              ):
+                  f.write(
+                      f"| {rank} "
+                      f"| {name} "
+                      f"| {metrics['macro_f1'] * 100:.2f}% "
+                      f"| {metrics['micro_f1'] * 100:.2f}% "
+                      f"| {metrics['precision_macro'] * 100:.2f}% "
+                      f"| {metrics['recall_macro'] * 100:.2f}% |\n"
+                  )
+
+              f.write("\n## Improvement over individual models\n\n")
+
+              f.write(
+                  "| Individual model | Macro F1 "
+                  "| Selected strategy difference (pp) |\n"
+              )
+
+              f.write("|---|---:|---:|\n")
+
+              for name in [
+                  "logistic_tuned",
+                  "svm_tuned",
+                  "lora_tuned",
+              ]:
+                  baseline = results["grouped_validation"][name]
+
+                  change = (
+                      best["macro_f1"] - baseline["macro_f1"]
+                  ) * 100
+
+                  f.write(
+                      f"| {name} "
+                      f"| {baseline['macro_f1'] * 100:.2f}% "
+                      f"| {change:+.2f} |\n"
+                  )
+
+              f.write("\n## Evaluation integrity\n\n")
+
+              f.write("- Expanded dataset verified\n")
+              f.write("- Existing LoRA adapter verified\n")
+              f.write("- Five contract-grouped validation folds\n")
+              f.write("- Weight combinations verified\n")
+              f.write("- Test predictions excluded\n")
+              f.write("- Independent evaluation still required\n")
+
+              f.write("\n---\n\n")
+              f.write(report)
+          PY
+
+      - name: Upload advanced ensemble results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: advanced-ensemble-results
+          path: contract-risk-classifier/results/advanced-ensemble/
+          retention-days: 30
+          if-no-files-found: warn
