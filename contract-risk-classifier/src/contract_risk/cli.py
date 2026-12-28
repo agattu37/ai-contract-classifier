@@ -55,7 +55,9 @@ def cmd_prepare_data(args: argparse.Namespace) -> int:
     print(f"Clause chunks: {stats['n_chunks']:,}")
     print(f"Positive chunks: {stats['positive_chunks']:,}")
     print(f"Multi-label chunks: {stats['multi_label_chunks']:,}")
-    print(f"Imbalance ratio: {stats['imbalance_ratio']:.1f}x")
+
+    if stats.get("imbalance_ratio") is not None:
+        print(f"Imbalance ratio: {stats['imbalance_ratio']:.1f}x")
 
     for split, info in sorted(stats["per_split"].items()):
         print(
@@ -78,6 +80,150 @@ def cmd_prepare_data(args: argparse.Namespace) -> int:
     return 0
 
 
+# Dataset verification
+
+def _verify_dataset(splits, expanded=False):
+    import numpy as np
+
+    from .metrics import labels_matrix
+
+    required = ("train", "validation", "test")
+
+    expected_sizes = {
+        "train": 9241,
+        "validation": 1418,
+        "test": 1341,
+    }
+
+    contract_ids = {}
+    report = {}
+    total = 0
+
+    for name in required:
+        if name not in splits:
+            raise ValueError(f"Missing dataset split: {name}")
+
+        df = splits[name]
+
+        if df.empty:
+            raise ValueError(f"Empty dataset split: {name}")
+
+        required_columns = {
+            "text",
+            "labels",
+            "contract_id",
+        }
+
+        missing = required_columns - set(df.columns)
+
+        if missing:
+            raise ValueError(
+                f"Missing columns in {name}: {sorted(missing)}"
+            )
+
+        if df["text"].isna().any():
+            raise ValueError(f"Missing text in {name}")
+
+        if df["text"].astype(str).str.strip().eq("").any():
+            raise ValueError(f"Empty text in {name}")
+
+        if df["contract_id"].isna().any():
+            raise ValueError(f"Missing contract IDs in {name}")
+
+        if expanded and len(df) != expected_sizes[name]:
+            raise ValueError(
+                f"Expected {expected_sizes[name]} samples in "
+                f"{name}, received {len(df)}."
+            )
+
+        labels = labels_matrix(df)
+
+        if labels.shape != (len(df), len(LABELS)):
+            raise ValueError(
+                f"Unexpected label dimensions in {name}"
+            )
+
+        if not np.isin(labels, [0, 1]).all():
+            raise ValueError(
+                f"Invalid label values in {name}"
+            )
+
+        contract_ids[name] = set(
+            df["contract_id"].astype(str)
+        )
+
+        if name == "train":
+            counts = labels.sum(axis=0)
+
+            for label, count in zip(LABELS, counts):
+                if count == 0 or count == len(df):
+                    raise ValueError(
+                        f"Training label lacks class variation: {label}"
+                    )
+
+        report[name] = {
+            "samples": int(len(df)),
+            "contracts": int(len(contract_ids[name])),
+        }
+
+        total += len(df)
+
+    for first, second in [
+        ("train", "validation"),
+        ("train", "test"),
+        ("validation", "test"),
+    ]:
+        overlap = contract_ids[first] & contract_ids[second]
+
+        if overlap:
+            raise ValueError(
+                f"Data leakage between {first} and {second}: "
+                f"{len(overlap)} shared contracts."
+            )
+
+    print("\nDataset verification")
+
+    for name in required:
+        print(
+            f"{name}: "
+            f"{report[name]['samples']:,} samples, "
+            f"{report[name]['contracts']:,} contracts"
+        )
+
+    print(f"Total samples: {total:,}")
+    print(f"Risk categories: {len(LABELS)}")
+    print("Contract separation verified.")
+
+    return {
+        "total_samples": int(total),
+        "risk_categories": len(LABELS),
+        "splits": report,
+        "contract_separation": True,
+        "expanded_size_verified": bool(expanded),
+    }
+
+
+def cmd_verify_data(args: argparse.Namespace) -> int:
+    from .data_prep import load_splits
+
+    validate_taxonomy()
+
+    splits = load_splits(args.data_dir)
+
+    report = _verify_dataset(
+        splits,
+        expanded=args.require_expanded,
+    )
+
+    path = Path(args.results_dir) / "dataset_verification.json"
+
+    _save_json(report, path)
+
+    print(f"\nVerification report saved to {path}")
+
+    return 0
+
+
 # Baseline models
 
 def cmd_baseline(args: argparse.Namespace) -> int:
@@ -90,7 +236,10 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         splits,
         BaselineConfig(),
         out_dir=args.results_dir,
+        eval_split=args.eval_split,
     )
+
+    print(f"\nEvaluation split: {args.eval_split}")
 
     print("\nMajority baseline")
     print(json.dumps(results["majority"]["summary"], indent=2))
@@ -103,16 +252,57 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
+# Model configuration
+
 def _model_config(args: argparse.Namespace):
     from .modeling import ModelConfig
+
+    alpha = (
+        args.lora_alpha
+        if args.lora_alpha is not None
+        else args.lora_r * 2
+    )
 
     return ModelConfig(
         base_model=args.base_model,
         max_length=args.max_length,
         lora_r=args.lora_r,
-        lora_alpha=args.lora_alpha,
+        lora_alpha=alpha,
         lora_dropout=args.lora_dropout,
+        attention_mode=args.attention_mode,
+        use_rslora=args.use_rslora,
     )
+
+
+def _print_model_config(cfg):
+    print("\nModel configuration")
+    print(f"Base model: {cfg.base_model}")
+    print(f"Maximum sequence length: {cfg.max_length}")
+    print(f"LoRA rank: {cfg.lora_r}")
+    print(f"LoRA alpha: {cfg.lora_alpha}")
+    print(f"LoRA dropout: {cfg.lora_dropout}")
+    print(f"Attention mode: {cfg.attention_mode}")
+    print(f"Rank-stabilized LoRA: {cfg.use_rslora}")
+    print(f"Risk categories: {cfg.num_labels}")
+
+
+def _print_parameter_summary(summary):
+    print("\nParameter counts")
+
+    print(f"Total: {summary['total_parameters']:,}")
+    print(f"Trainable: {summary['trainable_parameters']:,}")
+    print(f"Frozen: {summary['frozen_parameters']:,}")
+    print(f"LoRA: {summary['lora_parameters']:,}")
+
+    print(
+        f"Other trainable parameters: "
+        f"{summary['other_trainable_parameters']:,}"
+    )
+
+    print(f"Adapter layers: {summary['adapter_layers']}")
+    print(f"Trainable percentage: {summary['trainable_pct']:.4f}%")
+    print(f"Frozen percentage: {summary['frozen_pct']:.4f}%")
+    print(f"LoRA percentage: {summary['lora_pct']:.4f}%")
 
 
 # Model parameter verification
@@ -124,38 +314,37 @@ def cmd_parameters(args: argparse.Namespace) -> int:
         build_model,
         environment_report,
         parameter_summary,
+        verify_forward_pass,
     )
+
+    validate_taxonomy()
 
     set_seed(args.seed)
 
     cfg = _model_config(args)
-    _, model = build_model(cfg)
+
+    tokenizer, model = build_model(cfg)
 
     summary = parameter_summary(model)
 
-    print("\nModel configuration")
-    print(f"Base model: {cfg.base_model}")
-    print(f"LoRA rank: {cfg.lora_r}")
-    print(f"LoRA alpha: {cfg.lora_alpha}")
-    print(f"LoRA dropout: {cfg.lora_dropout}")
+    _print_model_config(cfg)
+    _print_parameter_summary(summary)
 
-    print("\nParameter counts")
-    print(f"Total: {summary['total_parameters']:,}")
-    print(f"Trainable: {summary['trainable_parameters']:,}")
-    print(f"Frozen: {summary['frozen_parameters']:,}")
-    print(f"LoRA: {summary['lora_parameters']:,}")
-
-    print(
-        f"Other trainable parameters: "
-        f"{summary['other_trainable_parameters']:,}"
+    verification = verify_forward_pass(
+        model,
+        tokenizer,
+        cfg,
     )
 
-    print(f"Trainable percentage: {summary['trainable_pct']:.4f}%")
-    print(f"Frozen percentage: {summary['frozen_pct']:.4f}%")
+    print("\nForward pass verification")
+    print(f"Status: {verification['forward_pass']}")
+    print(f"Output shape: {verification['output_shape']}")
+    print(f"Device: {verification['device']}")
 
     report = {
         "model_config": cfg.to_dict(),
         "parameters": summary,
+        "forward_pass": verification,
         "environment": environment_report(),
         "seed": args.seed,
     }
@@ -169,13 +358,204 @@ def cmd_parameters(args: argparse.Namespace) -> int:
     return 0
 
 
+# LoRA configuration comparison
+
+def cmd_compare_ranks(args: argparse.Namespace) -> int:
+    import gc
+
+    from transformers import set_seed
+
+    from .modeling import (
+        ModelConfig,
+        build_model,
+        environment_report,
+        parameter_summary,
+        verify_forward_pass,
+    )
+
+    validate_taxonomy()
+
+    configurations = [
+        {
+            "name": "original_rank16",
+            "rank": 16,
+            "alpha": 32,
+            "dropout": 0.1,
+            "attention_mode": "qv",
+            "use_rslora": False,
+        },
+        {
+            "name": "full_rank8",
+            "rank": 8,
+            "alpha": 16,
+            "dropout": 0.05,
+            "attention_mode": "full",
+            "use_rslora": False,
+        },
+        {
+            "name": "full_rank16",
+            "rank": 16,
+            "alpha": 32,
+            "dropout": 0.05,
+            "attention_mode": "full",
+            "use_rslora": False,
+        },
+        {
+            "name": "full_rank32",
+            "rank": 32,
+            "alpha": 64,
+            "dropout": 0.05,
+            "attention_mode": "full",
+            "use_rslora": False,
+        },
+        {
+            "name": "rslora_rank16",
+            "rank": 16,
+            "alpha": 8,
+            "dropout": 0.05,
+            "attention_mode": "full",
+            "use_rslora": True,
+        },
+    ]
+
+    results = []
+
+    for experiment in configurations:
+        print("\n" + "=" * 60)
+        print(f"Checking {experiment['name']}")
+        print("=" * 60)
+
+        set_seed(args.seed)
+
+        cfg = ModelConfig(
+            base_model=args.base_model,
+            max_length=args.max_length,
+            lora_r=experiment["rank"],
+            lora_alpha=experiment["alpha"],
+            lora_dropout=experiment["dropout"],
+            attention_mode=experiment["attention_mode"],
+            use_rslora=experiment["use_rslora"],
+        )
+
+        tokenizer, model = build_model(cfg)
+
+        summary = parameter_summary(model)
+
+        verification = verify_forward_pass(
+            model,
+            tokenizer,
+            cfg,
+        )
+
+        _print_model_config(cfg)
+        _print_parameter_summary(summary)
+
+        print(
+            f"Forward pass: {verification['forward_pass']}"
+        )
+
+        results.append(
+            {
+                "name": experiment["name"],
+                "model_config": cfg.to_dict(),
+                "parameters": summary,
+                "forward_pass": verification,
+            }
+        )
+
+        del model
+        del tokenizer
+
+        gc.collect()
+
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    report = {
+        "base_model": args.base_model,
+        "seed": args.seed,
+        "configurations_checked": len(results),
+        "environment": environment_report(),
+        "experiments": results,
+    }
+
+    results_dir = Path(args.results_dir)
+
+    _save_json(
+        report,
+        results_dir / "rank_comparison.json",
+    )
+
+    lines = [
+        "# LoRA Configuration Verification",
+        "",
+        "| Configuration | Rank | Alpha | Attention | "
+        "Adapter layers | LoRA parameters | "
+        "Trainable percentage | Forward pass |",
+        "|---|---:|---:|---|---:|---:|---:|---|",
+    ]
+
+    for result in results:
+        cfg = result["model_config"]
+        params = result["parameters"]
+        verification = result["forward_pass"]
+
+        lines.append(
+            f"| {result['name']} "
+            f"| {cfg['lora_r']} "
+            f"| {cfg['lora_alpha']} "
+            f"| {cfg['attention_mode']} "
+            f"| {params['adapter_layers']} "
+            f"| {params['lora_parameters']:,} "
+            f"| {params['trainable_pct']:.4f}% "
+            f"| {verification['forward_pass']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Verification method",
+            "",
+            "- Each model was initialized with the same seed.",
+            "- Adapter parameters were counted directly.",
+            "- Classification output dimensions were checked.",
+            "- Forward passes were checked for finite logits.",
+            "- No model training was performed.",
+            "- Classification performance remains unmeasured.",
+            "",
+        ]
+    )
+
+    markdown = "\n".join(lines)
+
+    (results_dir / "rank_comparison.md").write_text(
+        markdown,
+        encoding="utf-8",
+    )
+
+    print("\n" + markdown)
+
+    print(f"\nResults saved to {results_dir}")
+
+    return 0
+
+
 # LoRA training
 
 def cmd_train(args: argparse.Namespace) -> int:
     from .data_prep import load_splits
     from .train import TrainConfig, train
 
+    validate_taxonomy()
+
     splits = load_splits(args.data_dir)
+
+    dataset_report = _verify_dataset(
+        splits,
+        expanded=args.require_expanded,
+    )
 
     model_cfg = _model_config(args)
 
@@ -204,12 +584,9 @@ def cmd_train(args: argparse.Namespace) -> int:
         * train_cfg.gradient_accumulation_steps
     )
 
+    _print_model_config(model_cfg)
+
     print("\nTraining configuration")
-    print(f"Base model: {model_cfg.base_model}")
-    print(f"Maximum length: {model_cfg.max_length}")
-    print(f"LoRA rank: {model_cfg.lora_r}")
-    print(f"LoRA alpha: {model_cfg.lora_alpha}")
-    print(f"LoRA dropout: {model_cfg.lora_dropout}")
     print(f"Epochs: {train_cfg.epochs}")
     print(f"Learning rate: {train_cfg.learning_rate}")
     print(f"Batch size: {train_cfg.train_batch_size}")
@@ -222,11 +599,63 @@ def cmd_train(args: argparse.Namespace) -> int:
     print(f"Early stopping patience: {train_cfg.early_stopping_patience}")
     print(f"Checkpoint interval: {train_cfg.save_steps}")
     print(f"Seed: {train_cfg.seed}")
+    print(f"Resume training: {args.resume}")
 
-    print("\nDataset sizes")
+    results_dir = Path(args.results_dir)
 
-    for name, df in splits.items():
-        print(f"{name}: {len(df):,} samples")
+    experiment = {
+        "model_config": model_cfg.to_dict(),
+        "train_config": train_cfg.to_dict(),
+        "dataset": dataset_report,
+        "effective_batch_size": effective_batch_size,
+        "seed": args.seed,
+    }
+
+    _save_json(
+        experiment,
+        results_dir / "training_configuration.json",
+    )
+
+    if args.verify_before_training:
+        import gc
+
+        from transformers import set_seed
+
+        from .modeling import (
+            build_model,
+            parameter_summary,
+            verify_forward_pass,
+        )
+
+        set_seed(args.seed)
+
+        tokenizer, model = build_model(model_cfg)
+
+        verification = verify_forward_pass(
+            model,
+            tokenizer,
+            model_cfg,
+        )
+
+        summary = parameter_summary(model)
+
+        _print_parameter_summary(summary)
+
+        _save_json(
+            {
+                "model_config": model_cfg.to_dict(),
+                "parameters": summary,
+                "forward_pass": verification,
+            },
+            results_dir / "pretraining_verification.json",
+        )
+
+        del tokenizer
+        del model
+
+        gc.collect()
+
+        print("\nPre-training verification passed.")
 
     metrics = train(
         splits,
@@ -238,10 +667,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     print("\nFinal validation metrics")
 
     for key, value in sorted(metrics.items()):
-        print(f"{key:<30} {value:.4f}")
-
-    # Keep validation results separate from test metrics.
-    results_dir = Path(args.results_dir)
+        print(f"{key:<35} {value:.4f}")
 
     _save_json(
         metrics,
@@ -269,7 +695,6 @@ def cmd_train(args: argparse.Namespace) -> int:
                 f"{metadata['best_metric']:.4f}"
             )
 
-        # Display the class weights used during training.
         if metadata.get("pos_weights"):
             print("\nPositive class weights")
 
@@ -299,6 +724,11 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     splits = load_splits(args.data_dir)
 
+    _verify_dataset(
+        splits,
+        expanded=args.require_expanded,
+    )
+
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
 
@@ -318,13 +748,31 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     baseline_metrics = None
 
     if baseline_path.exists():
-        baseline_metrics = json.loads(
+        candidate = json.loads(
             baseline_path.read_text(encoding="utf-8")
         )
+
+        baseline_split = candidate.get(
+            "config", {}
+        ).get("eval_split")
+
+        expected_train = len(splits["train"])
+        expected_test = len(splits["test"])
+
+        if (
+            baseline_split == "test"
+            and candidate.get("n_train") == expected_train
+            and candidate.get("n_eval") == expected_test
+        ):
+            baseline_metrics = candidate
+        else:
+            print(
+                "Baseline results do not match the current "
+                "dataset sizes or evaluation split."
+            )
     else:
         print("Baseline results unavailable. Run baseline first.")
 
-    # Generate validation and test predictions separately.
     val_probs = predict_split(
         analyzer,
         splits["validation"],
@@ -366,7 +814,6 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         results["threshold_tuning"]["thresholds"],
     )
 
-    # Generate confusion matrices for selected risk categories.
     for label in ("Uncapped Liability", "Auto-Renewal"):
         if label in LABELS:
             filename = label.replace(" ", "_").lower()
@@ -493,24 +940,63 @@ def cmd_taxonomy(args: argparse.Namespace) -> int:
     return 0
 
 
+# Shared model arguments
+
 def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
-    # Shared settings for training and parameter inspection.
     parser.add_argument(
         "--base-model",
         default="distilbert-base-uncased",
     )
 
-    parser.add_argument("--max-length", type=int, default=384)
-    parser.add_argument("--lora-r", type=int, default=16)
-    parser.add_argument("--lora-alpha", type=int, default=32)
-    parser.add_argument("--lora-dropout", type=float, default=0.1)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--max-length",
+        type=int,
+        default=384,
+    )
+
+    parser.add_argument(
+        "--lora-r",
+        type=int,
+        default=16,
+    )
+
+    parser.add_argument(
+        "--lora-alpha",
+        type=int,
+        default=None,
+        help="Defaults to twice the LoRA rank",
+    )
+
+    parser.add_argument(
+        "--lora-dropout",
+        type=float,
+        default=0.05,
+    )
+
+    parser.add_argument(
+        "--attention-mode",
+        choices=["qv", "full"],
+        default="full",
+        help="Select query/value or all attention projections",
+    )
+
+    parser.add_argument(
+        "--use-rslora",
+        action="store_true",
+        help="Enable rank-stabilized LoRA",
+    )
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="contract_risk",
-        description="Contract risk classification using DistilBERT and LoRA.",
+        description="Multi-label contract risk classification using LoRA.",
     )
 
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -523,7 +1009,6 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
 
-    # Dataset preparation
     p = sub.add_parser(
         "prepare-data",
         help="Prepare CUAD clause-level datasets",
@@ -539,25 +1024,55 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.set_defaults(func=cmd_prepare_data)
 
-    # Baseline evaluation
+    p = sub.add_parser(
+        "verify-data",
+        help="Verify dataset integrity and contract separation",
+    )
+
+    p.add_argument(
+        "--require-expanded",
+        action="store_true",
+    )
+
+    p.set_defaults(func=cmd_verify_data)
+
     p = sub.add_parser(
         "baseline",
         help="Run majority and TF-IDF baselines",
     )
 
+    p.add_argument(
+        "--eval-split",
+        choices=["validation", "test"],
+        default="test",
+    )
+
     p.set_defaults(func=cmd_baseline)
 
-    # Parameter verification
     p = sub.add_parser(
         "parameters",
-        help="Inspect trainable and frozen model parameters",
+        help="Inspect model parameters and verify inference",
     )
 
     _add_model_arguments(p)
 
     p.set_defaults(func=cmd_parameters)
 
-    # LoRA fine-tuning
+    p = sub.add_parser(
+        "compare-ranks",
+        help="Compare five LoRA configurations without training",
+    )
+
+    p.add_argument(
+        "--base-model",
+        default="distilbert-base-uncased",
+    )
+
+    p.add_argument("--max-length", type=int, default=384)
+    p.add_argument("--seed", type=int, default=42)
+
+    p.set_defaults(func=cmd_compare_ranks)
+
     p = sub.add_parser(
         "train",
         help="Fine-tune the contract classifier",
@@ -571,14 +1086,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--learning-rate",
         type=float,
         default=3e-4,
-        help="Initial learning rate for fine-tuning",
     )
 
     p.add_argument(
         "--max-pos-weight",
         type=float,
         default=8.0,
-        help="Maximum positive weight after square-root scaling",
     )
 
     p.add_argument("--batch-size", type=int, default=16)
@@ -593,23 +1106,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup-fraction", type=float, default=0.06)
     p.add_argument("--save-steps", type=int, default=100)
-
-    p.add_argument(
-        "--patience",
-        type=int,
-        default=3,
-        help="Evaluation checks without improvement before stopping",
-    )
-
+    p.add_argument("--patience", type=int, default=3)
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--output-dir", default=None)
     p.add_argument("--checkpoint-dir", default="checkpoints")
     p.add_argument("--no-fp16", action="store_true")
     p.add_argument("--resume", action="store_true")
 
+    p.add_argument(
+        "--require-expanded",
+        action="store_true",
+        help="Require the verified 12,000-sample dataset",
+    )
+
+    p.add_argument(
+        "--verify-before-training",
+        action="store_true",
+        help="Run a forward-pass check before training",
+    )
+
     p.set_defaults(func=cmd_train)
 
-    # Model evaluation
     p = sub.add_parser(
         "evaluate",
         help="Calibrate thresholds and evaluate test predictions",
@@ -617,9 +1134,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--batch-size", type=int, default=32)
 
+    p.add_argument(
+        "--require-expanded",
+        action="store_true",
+    )
+
     p.set_defaults(func=cmd_evaluate)
 
-    # ROI estimates
     p = sub.add_parser(
         "roi",
         help="Estimate review costs and savings",
@@ -632,7 +1153,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.set_defaults(func=cmd_roi)
 
-    # Contract analysis
     p = sub.add_parser(
         "analyze",
         help="Analyze a contract from a file or standard input",
@@ -643,7 +1163,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.set_defaults(func=cmd_analyze)
 
-    # Risk taxonomy
     p = sub.add_parser(
         "taxonomy",
         help="Display contract risk categories",
@@ -656,6 +1175,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+
     args = parser.parse_args(argv)
 
     _setup_logging(args.verbose)
