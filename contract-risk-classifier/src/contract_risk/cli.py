@@ -1,16 +1,4 @@
-"""One entrypoint for the whole pipeline.
-
-    python -m contract_risk.cli prepare-data
-    python -m contract_risk.cli baseline
-    python -m contract_risk.cli train
-    python -m contract_risk.cli evaluate
-    python -m contract_risk.cli roi
-    python -m contract_risk.cli analyze --file data/sample_contract.txt
-
-Having a CLI instead of only notebooks is a small thing that reads as
-professional: it means every result in the README was produced by a command
-someone else can run, in order, and get the same artifacts.
-"""
+"""Command-line interface for contract risk classification."""
 
 from __future__ import annotations
 
@@ -31,214 +19,565 @@ def _setup_logging(verbose: bool) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
+def _save_json(data: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
 
+    path.write_text(
+        json.dumps(data, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+
+
+# Dataset preparation
 
 def cmd_prepare_data(args: argparse.Namespace) -> int:
     from .data_prep import PrepConfig, prepare
 
     validate_taxonomy()
+
     cfg = PrepConfig(
         min_chars=args.min_chars,
         max_chars=args.max_chars,
         negative_ratio=args.negative_ratio,
         seed=args.seed,
     )
-    df, stats = prepare(source=args.source, out_dir=args.out_dir, cfg=cfg)
-    print(f"\nBuilt {stats['n_chunks']:,} clause chunks from {stats['n_contracts']} contracts")
-    print(f"  positive chunks : {stats['positive_chunks']:,}")
-    print(f"  multi-label     : {stats['multi_label_chunks']:,}")
-    print(f"  imbalance ratio : {stats['imbalance_ratio']:.1f}x")
+
+    output_dir = args.out_dir or args.data_dir
+
+    _, stats = prepare(
+        source=args.source,
+        out_dir=output_dir,
+        cfg=cfg,
+    )
+
+    print("\nDataset summary")
+    print(f"Contracts: {stats['n_contracts']:,}")
+    print(f"Clause chunks: {stats['n_chunks']:,}")
+    print(f"Positive chunks: {stats['positive_chunks']:,}")
+    print(f"Multi-label chunks: {stats['multi_label_chunks']:,}")
+    print(f"Imbalance ratio: {stats['imbalance_ratio']:.1f}x")
+
     for split, info in sorted(stats["per_split"].items()):
-        print(f"  {split:<11}: {info['chunks']:>6,} chunks / {info['contracts']:>3} contracts")
-    print(f"\nSaved to {args.out_dir}/")
+        print(
+            f"{split}: {info['chunks']:,} chunks, "
+            f"{info['contracts']:,} contracts"
+        )
+
+    print(f"\nDataset saved to {output_dir}")
 
     if args.plot:
         from .evaluate import plot_label_distribution
 
-        path = plot_label_distribution(stats, Path(args.results_dir) / "label_distribution.png")
-        print(f"Wrote {path}")
+        path = plot_label_distribution(
+            stats,
+            Path(args.results_dir) / "label_distribution.png",
+        )
+
+        print(f"Saved plot to {path}")
+
     return 0
 
+
+# Baseline models
 
 def cmd_baseline(args: argparse.Namespace) -> int:
     from .baselines import BaselineConfig, run_baselines
     from .data_prep import load_splits
 
     splits = load_splits(args.data_dir)
-    results = run_baselines(splits, BaselineConfig(), out_dir=args.results_dir)
-    print("\nBaseline A (majority) :", json.dumps(results["majority"]["summary"], indent=None))
-    print("Baseline B (TF-IDF+LR):", json.dumps(results["tfidf_logreg"]["summary"], indent=None))
-    print(f"\nSaved to {args.results_dir}/baseline_metrics.json")
+
+    results = run_baselines(
+        splits,
+        BaselineConfig(),
+        out_dir=args.results_dir,
+    )
+
+    print("\nMajority baseline")
+    print(json.dumps(results["majority"]["summary"], indent=2))
+
+    print("\nTF-IDF + Logistic Regression")
+    print(json.dumps(results["tfidf_logreg"]["summary"], indent=2))
+
+    print(f"\nResults saved to {args.results_dir}/baseline_metrics.json")
+
     return 0
 
 
+def _model_config(args: argparse.Namespace):
+    from .modeling import ModelConfig
+
+    return ModelConfig(
+        base_model=args.base_model,
+        max_length=args.max_length,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+    )
+
+
+# Model parameter verification
+
+def cmd_parameters(args: argparse.Namespace) -> int:
+    from transformers import set_seed
+
+    from .modeling import (
+        build_model,
+        environment_report,
+        parameter_summary,
+    )
+
+    set_seed(args.seed)
+
+    cfg = _model_config(args)
+    _, model = build_model(cfg)
+
+    summary = parameter_summary(model)
+
+    print("\nModel configuration")
+    print(f"Base model: {cfg.base_model}")
+    print(f"LoRA rank: {cfg.lora_r}")
+    print(f"LoRA alpha: {cfg.lora_alpha}")
+    print(f"LoRA dropout: {cfg.lora_dropout}")
+
+    print("\nParameter counts")
+    print(f"Total: {summary['total_parameters']:,}")
+    print(f"Trainable: {summary['trainable_parameters']:,}")
+    print(f"Frozen: {summary['frozen_parameters']:,}")
+    print(f"LoRA: {summary['lora_parameters']:,}")
+
+    print(
+        f"Other trainable parameters: "
+        f"{summary['other_trainable_parameters']:,}"
+    )
+
+    print(f"Trainable percentage: {summary['trainable_pct']:.4f}%")
+    print(f"Frozen percentage: {summary['frozen_pct']:.4f}%")
+
+    report = {
+        "model_config": cfg.to_dict(),
+        "parameters": summary,
+        "environment": environment_report(),
+        "seed": args.seed,
+    }
+
+    path = Path(args.results_dir) / "parameter_summary.json"
+
+    _save_json(report, path)
+
+    print(f"\nParameter report saved to {path}")
+
+    return 0
+
+
+# LoRA training
+
 def cmd_train(args: argparse.Namespace) -> int:
     from .data_prep import load_splits
-    from .modeling import ModelConfig
     from .train import TrainConfig, train
 
     splits = load_splits(args.data_dir)
-    model_cfg = ModelConfig(base_model=args.base_model, max_length=args.max_length, lora_r=args.lora_r)
+
+    model_cfg = _model_config(args)
+
+    output_dir = args.output_dir or args.adapter_dir
+
     train_cfg = TrainConfig(
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         checkpoint_dir=args.checkpoint_dir,
         epochs=args.epochs,
         learning_rate=args.learning_rate,
         train_batch_size=args.batch_size,
+        eval_batch_size=args.eval_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        weight_decay=args.weight_decay,
+        warmup_fraction=args.warmup_fraction,
+        save_steps=args.save_steps,
+        seed=args.seed,
+        fp16=not args.no_fp16,
+        early_stopping_patience=args.patience,
+        dataloader_num_workers=args.num_workers,
     )
-    metrics = train(splits, model_cfg, train_cfg, resume=args.resume)
-    print("\nFinal validation metrics:")
+
+    print("\nTraining configuration")
+    print(f"Base model: {model_cfg.base_model}")
+    print(f"LoRA rank: {model_cfg.lora_r}")
+    print(f"Epochs: {train_cfg.epochs}")
+    print(f"Learning rate: {train_cfg.learning_rate}")
+    print(f"Batch size: {train_cfg.train_batch_size}")
+    print(f"Seed: {train_cfg.seed}")
+
+    metrics = train(
+        splits,
+        model_cfg,
+        train_cfg,
+        resume=args.resume,
+    )
+
+    print("\nFinal validation metrics")
+
     for key, value in sorted(metrics.items()):
-        print(f"  {key:<28} {value:.4f}")
-    print(f"\nAdapter saved to {args.output_dir}/")
+        print(f"{key:<30} {value:.4f}")
+
+    # Keep validation results separate from final test metrics.
+    results_dir = Path(args.results_dir)
+
+    _save_json(
+        metrics,
+        results_dir / "validation_metrics.json",
+    )
+
+    metadata_path = Path(output_dir) / "run_metadata.json"
+
+    if metadata_path.exists():
+        metadata = json.loads(
+            metadata_path.read_text(encoding="utf-8")
+        )
+
+        print("\nTraining parameters")
+        print(f"Trainable: {metadata['trainable_parameters']:,}")
+        print(f"Total: {metadata['total_parameters']:,}")
+        print(f"Trainable percentage: {metadata['trainable_pct']:.4f}%")
+
+    print(f"\nAdapter saved to {output_dir}")
+
     return 0
 
 
+# Model evaluation
+
 def cmd_evaluate(args: argparse.Namespace) -> int:
     from .data_prep import load_splits
-    from .evaluate import full_evaluation, plot_per_label_f1, predict_split
+    from .evaluate import (
+        full_evaluation,
+        plot_confusion_for_label,
+        plot_per_label_f1,
+        predict_split,
+    )
     from .inference import ContractRiskAnalyzer
     from .metrics import apply_thresholds, labels_matrix
 
     splits = load_splits(args.data_dir)
-    analyzer = ContractRiskAnalyzer.from_pretrained(args.adapter_dir)
 
-    baseline_path = Path(args.results_dir) / "baseline_metrics.json"
-    baseline_metrics = (
-        json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else None
+    results_dir = Path(args.results_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    adapter_dir = Path(args.adapter_dir)
+
+    if not adapter_dir.is_dir():
+        raise FileNotFoundError(
+            f"Adapter directory not found: {adapter_dir}"
+        )
+
+    analyzer = ContractRiskAnalyzer.from_pretrained(
+        args.adapter_dir
     )
-    if baseline_metrics is None:
-        print("No baseline_metrics.json found - run `baseline` first for a comparison table.")
 
-    val_probs = predict_split(analyzer, splits["validation"])
-    test_probs = predict_split(analyzer, splits["test"])
+    baseline_path = results_dir / "baseline_metrics.json"
+
+    baseline_metrics = None
+
+    if baseline_path.exists():
+        baseline_metrics = json.loads(
+            baseline_path.read_text(encoding="utf-8")
+        )
+    else:
+        print("Baseline results unavailable. Run baseline first.")
+
+    # Generate validation and test predictions separately.
+    val_probs = predict_split(
+        analyzer,
+        splits["validation"],
+        batch_size=args.batch_size,
+    )
+
+    test_probs = predict_split(
+        analyzer,
+        splits["test"],
+        batch_size=args.batch_size,
+    )
+
     results = full_evaluation(
-        val_probs, splits["validation"], test_probs, splits["test"],
-        out_dir=args.results_dir, baseline_metrics=baseline_metrics,
+        val_probs,
+        splits["validation"],
+        test_probs,
+        splits["test"],
+        out_dir=results_dir,
+        baseline_metrics=baseline_metrics,
     )
+
+    baseline_rows = None
+
+    if baseline_metrics:
+        baseline_rows = baseline_metrics.get(
+            "tfidf_logreg", {}
+        ).get("per_label")
 
     plot_per_label_f1(
         results["test_tuned_thresholds"]["per_label"],
-        baseline_metrics["tfidf_logreg"]["per_label"] if baseline_metrics else None,
-        Path(args.results_dir) / "per_label_f1.png",
+        baseline_rows,
+        results_dir / "per_label_f1.png",
     )
-    from .evaluate import plot_confusion_for_label
 
     y_test = labels_matrix(splits["test"])
-    preds = apply_thresholds(test_probs, results["threshold_tuning"]["thresholds"])
-    for label in ("Uncapped Liability", "Auto-Renewal"):
-        plot_confusion_for_label(
-            y_test, preds, label,
-            Path(args.results_dir) / f"confusion_{label.replace(' ', '_').lower()}.png",
-        )
 
-    print("\n" + (Path(args.results_dir) / "evaluation_report.md").read_text(encoding="utf-8"))
+    preds = apply_thresholds(
+        test_probs,
+        results["threshold_tuning"]["thresholds"],
+    )
+
+    # Generate confusion matrices for selected risk categories.
+    for label in ("Uncapped Liability", "Auto-Renewal"):
+        if label in LABELS:
+            filename = label.replace(" ", "_").lower()
+
+            plot_confusion_for_label(
+                y_test,
+                preds,
+                label,
+                results_dir / f"confusion_{filename}.png",
+            )
+
+    default = results["test_default_threshold"]["summary"]
+    tuned = results["test_tuned_thresholds"]["summary"]
+
+    print("\nTest evaluation")
+    print(f"Default macro F1: {default['f1_macro']:.4f}")
+    print(f"Tuned macro F1: {tuned['f1_macro']:.4f}")
+    print(f"Tuned micro F1: {tuned['f1_micro']:.4f}")
+    print(f"Macro precision: {tuned['precision_macro']:.4f}")
+    print(f"Macro recall: {tuned['recall_macro']:.4f}")
+
+    report_path = results_dir / "evaluation_report.md"
+
+    print("\n" + report_path.read_text(encoding="utf-8"))
+
     return 0
 
 
+# Estimated review costs
+
 def cmd_roi(args: argparse.Namespace) -> int:
-    from .roi import ROIAssumptions, compute_roi, roi_markdown, save_roi, sensitivity_table
+    from .roi import (
+        ROIAssumptions,
+        compute_roi,
+        roi_markdown,
+        save_roi,
+        sensitivity_table,
+    )
 
     overrides = {}
+
     if args.flag_rate is not None:
         overrides["flag_rate"] = args.flag_rate
+
     if args.recall is not None:
         overrides["model_recall"] = args.recall
+
     if args.contracts is not None:
         overrides["contracts_per_year"] = args.contracts
+
     if args.rate is not None:
         overrides["blended_lawyer_hourly_cost"] = args.rate
 
     assumptions = ROIAssumptions(**overrides)
+
     result = compute_roi(assumptions)
     sensitivity = sensitivity_table(assumptions)
+
     print(roi_markdown(result, sensitivity))
-    path = save_roi(result, sensitivity, args.results_dir)
+
+    path = save_roi(
+        result,
+        sensitivity,
+        args.results_dir,
+    )
+
     print(f"\nSaved to {path}")
+
     return 0
 
+
+# Contract inference
 
 def cmd_analyze(args: argparse.Namespace) -> int:
     from .inference import ContractRiskAnalyzer
 
-    text = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+    if args.file:
+        text = Path(args.file).read_text(encoding="utf-8")
+    else:
+        text = sys.stdin.read()
+
+    if not text.strip():
+        raise ValueError("Contract text cannot be empty.")
+
     analyzer = ContractRiskAnalyzer.from_pretrained(
-        args.adapter_dir, thresholds_path=Path(args.results_dir) / "thresholds.json"
+        args.adapter_dir,
+        thresholds_path=Path(args.results_dir) / "thresholds.json",
     )
+
     report = analyzer.analyze(text)
+
     print(report.summary_text())
-    print()
+
     for finding in report.findings:
-        print(f"[clause {finding.clause_index}] {', '.join(finding.flags)} ({finding.max_severity})")
+        print(
+            f"\n[Clause {finding.clause_index}] "
+            f"{', '.join(finding.flags)} "
+            f"({finding.max_severity})"
+        )
+
         print(f"  {finding.text[:200]}...")
+
     if args.json:
-        Path(args.json).write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
-        print(f"\nWrote {args.json}")
+        _save_json(
+            report.to_dict(),
+            Path(args.json),
+        )
+
+        print(f"\nReport saved to {args.json}")
+
     return 0
 
 
 def cmd_taxonomy(args: argparse.Namespace) -> int:
     validate_taxonomy()
     print(taxonomy_markdown())
+
     return 0
 
 
-# ---------------------------------------------------------------------------
+def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
+    # Shared configuration for training and parameter inspection.
+    parser.add_argument(
+        "--base-model",
+        default="distilbert-base-uncased",
+    )
+
+    parser.add_argument("--max-length", type=int, default=384)
+    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--lora-dropout", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=42)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="contract_risk",
-        description="AI Contract Risk Classifier - CUAD, LoRA, and a business case.",
+        description="Contract risk classification using DistilBERT and LoRA.",
     )
+
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--data-dir", default="data/processed")
     parser.add_argument("--results-dir", default="results")
     parser.add_argument("--adapter-dir", default="models/lora-adapter")
-    sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("prepare-data", help="CUAD -> clause-level multi-label splits")
-    p.add_argument("--source", default=None, help="path to CUADv1.json or data.zip")
-    p.add_argument("--out-dir", default="data/processed")
+    sub = parser.add_subparsers(
+        dest="command",
+        required=True,
+    )
+
+    # Dataset preparation
+    p = sub.add_parser(
+        "prepare-data",
+        help="Prepare CUAD clause-level datasets",
+    )
+
+    p.add_argument("--source", default=None)
+    p.add_argument("--out-dir", default=None)
     p.add_argument("--min-chars", type=int, default=250)
     p.add_argument("--max-chars", type=int, default=1400)
     p.add_argument("--negative-ratio", type=float, default=2.0)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--plot", action="store_true", help="also write label_distribution.png")
+    p.add_argument("--plot", action="store_true")
     p.set_defaults(func=cmd_prepare_data)
 
-    p = sub.add_parser("baseline", help="majority + TF-IDF/LogReg control group")
+    # Baseline evaluation
+    p = sub.add_parser(
+        "baseline",
+        help="Run majority and TF-IDF baselines",
+    )
+
     p.set_defaults(func=cmd_baseline)
 
-    p = sub.add_parser("train", help="LoRA fine-tune the clause classifier")
-    p.add_argument("--base-model", default="distilbert-base-uncased")
-    p.add_argument("--max-length", type=int, default=384)
-    p.add_argument("--lora-r", type=int, default=16)
+    # Parameter verification
+    p = sub.add_parser(
+        "parameters",
+        help="Inspect trainable and frozen model parameters",
+    )
+
+    _add_model_arguments(p)
+    p.set_defaults(func=cmd_parameters)
+
+    # LoRA fine-tuning
+    p = sub.add_parser(
+        "train",
+        help="Fine-tune the contract classifier",
+    )
+
+    _add_model_arguments(p)
+
     p.add_argument("--epochs", type=float, default=6.0)
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--output-dir", default="models/lora-adapter")
+    p.add_argument("--eval-batch-size", type=int, default=32)
+
+    p.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=2,
+    )
+
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--warmup-fraction", type=float, default=0.06)
+    p.add_argument("--save-steps", type=int, default=100)
+    p.add_argument("--patience", type=int, default=3)
+    p.add_argument("--num-workers", type=int, default=2)
+    p.add_argument("--output-dir", default=None)
     p.add_argument("--checkpoint-dir", default="checkpoints")
+    p.add_argument("--no-fp16", action="store_true")
     p.add_argument("--resume", action="store_true")
+
     p.set_defaults(func=cmd_train)
 
-    p = sub.add_parser("evaluate", help="tune thresholds on validation, report on test")
+    # Model evaluation
+    p = sub.add_parser(
+        "evaluate",
+        help="Calibrate thresholds and evaluate test predictions",
+    )
+
+    p.add_argument("--batch-size", type=int, default=32)
     p.set_defaults(func=cmd_evaluate)
 
-    p = sub.add_parser("roi", help="business case with sensitivity analysis")
+    # ROI estimates
+    p = sub.add_parser(
+        "roi",
+        help="Estimate review costs and savings",
+    )
+
     p.add_argument("--flag-rate", type=float, default=None)
     p.add_argument("--recall", type=float, default=None)
     p.add_argument("--contracts", type=int, default=None)
     p.add_argument("--rate", type=float, default=None)
+
     p.set_defaults(func=cmd_roi)
 
-    p = sub.add_parser("analyze", help="score one contract from a file or stdin")
+    # Contract analysis
+    p = sub.add_parser(
+        "analyze",
+        help="Analyze a contract from a file or standard input",
+    )
+
     p.add_argument("--file", default=None)
-    p.add_argument("--json", default=None, help="also write the report as JSON")
+    p.add_argument("--json", default=None)
+
     p.set_defaults(func=cmd_analyze)
 
-    p = sub.add_parser("taxonomy", help="print the CUAD -> risk label mapping")
+    # Risk taxonomy
+    p = sub.add_parser(
+        "taxonomy",
+        help="Display contract risk categories",
+    )
+
     p.set_defaults(func=cmd_taxonomy)
 
     return parser
@@ -247,7 +586,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
     _setup_logging(args.verbose)
+
     return int(args.func(args) or 0)
 
 
