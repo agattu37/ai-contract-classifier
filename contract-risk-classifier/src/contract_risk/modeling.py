@@ -10,18 +10,32 @@ from typing import Any, Iterable
 
 from .labels import ID2LABEL, LABEL2ID, NUM_LABELS
 
+
 log = logging.getLogger(__name__)
 
 
-# Attention projection names used by different transformer architectures.
-KNOWN_ATTENTION_MODULES: tuple[tuple[str, ...], ...] = (
+KNOWN_ATTENTION_MODULES = (
     ("q_lin", "v_lin"),
     ("query", "value"),
     ("q_proj", "v_proj"),
     ("Wqkv",),
 )
 
-KNOWN_HEAD_MODULES: tuple[str, ...] = (
+
+FULL_ATTENTION_MODULES = (
+    ("q_lin", "k_lin", "v_lin", "out_lin"),
+    ("q_proj", "k_proj", "v_proj", "o_proj"),
+    ("q_proj", "k_proj", "v_proj", "out_proj"),
+    (
+        "attention.self.query",
+        "attention.self.key",
+        "attention.self.value",
+        "attention.output.dense",
+    ),
+)
+
+
+KNOWN_HEAD_MODULES = (
     "classifier",
     "pre_classifier",
     "score",
@@ -34,19 +48,24 @@ class ModelConfig:
     base_model: str = "distilbert-base-uncased"
     max_length: int = 384
 
-    # LoRA hyperparameters
     lora_r: int = 16
     lora_alpha: int = 32
-    lora_dropout: float = 0.1
+    lora_dropout: float = 0.05
+
     target_modules: tuple[str, ...] | None = None
     num_labels: int = NUM_LABELS
+
+    attention_mode: str = "full"
+    use_rslora: bool = False
 
     def __post_init__(self):
         if not self.base_model.strip():
             raise ValueError("Base model cannot be empty.")
 
         if self.max_length <= 0:
-            raise ValueError("Maximum sequence length must be positive.")
+            raise ValueError(
+                "Maximum sequence length must be positive."
+            )
 
         if self.lora_r <= 0:
             raise ValueError("LoRA rank must be positive.")
@@ -55,13 +74,39 @@ class ModelConfig:
             raise ValueError("LoRA alpha must be positive.")
 
         if not 0 <= self.lora_dropout < 1:
-            raise ValueError("LoRA dropout must be in [0, 1).")
+            raise ValueError(
+                "LoRA dropout must be in [0, 1)."
+            )
 
-        if self.num_labels <= 0:
-            raise ValueError("Number of labels must be positive.")
+        if self.num_labels != NUM_LABELS:
+            raise ValueError(
+                f"Expected {NUM_LABELS} contract risk labels."
+            )
 
-        if isinstance(self.target_modules, list):
+        if self.attention_mode not in ("qv", "full"):
+            raise ValueError(
+                "Attention mode must be 'qv' or 'full'."
+            )
+
+        if isinstance(self.target_modules, str):
+            self.target_modules = (self.target_modules,)
+
+        elif isinstance(self.target_modules, list):
             self.target_modules = tuple(self.target_modules)
+
+        if self.target_modules is not None:
+            if not self.target_modules:
+                raise ValueError(
+                    "Target modules cannot be empty."
+                )
+
+            if any(
+                not isinstance(name, str) or not name.strip()
+                for name in self.target_modules
+            ):
+                raise ValueError(
+                    "Invalid target module name."
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -70,16 +115,21 @@ class ModelConfig:
 def resolve_target_modules(
     model,
     override: Iterable[str] | None = None,
+    attention_mode: str = "qv",
 ) -> list[str]:
-    # Find attention layers available in the selected model.
+    """Identify attention projections supported by the model."""
+
     module_names = {
-        name for name, _ in model.named_modules() if name
+        name
+        for name, _ in model.named_modules()
+        if name
     }
 
-    names = {
-        name.rsplit(".", 1)[-1]
-        for name in module_names
-    }
+    def module_exists(target):
+        return any(
+            name == target or name.endswith("." + target)
+            for name in module_names
+        )
 
     if override is not None:
         targets = (
@@ -89,15 +139,14 @@ def resolve_target_modules(
         )
 
         if not targets:
-            raise ValueError("At least one LoRA target is required.")
+            raise ValueError(
+                "At least one LoRA target is required."
+            )
 
         missing = [
             target
             for target in targets
-            if not any(
-                name == target or name.endswith("." + target)
-                for name in module_names
-            )
+            if not module_exists(target)
         ]
 
         if missing:
@@ -105,51 +154,74 @@ def resolve_target_modules(
                 f"LoRA target modules not found: {missing}"
             )
 
-        log.info("Using configured LoRA targets: %s", targets)
+        log.info("Configured LoRA targets: %s", targets)
+
         return targets
 
+    if attention_mode == "full":
+        for group in FULL_ATTENTION_MODULES:
+            if all(
+                module_exists(candidate)
+                for candidate in group
+            ):
+                targets = list(group)
+
+                log.info(
+                    "Full attention targets: %s",
+                    targets,
+                )
+
+                return targets
+
+        raise ValueError(
+            "Full attention projections could not be identified. "
+            "Use attention_mode='qv' or specify target_modules."
+        )
+
+    if attention_mode != "qv":
+        raise ValueError(
+            f"Unknown attention mode: {attention_mode}"
+        )
+
     for group in KNOWN_ATTENTION_MODULES:
-        if all(candidate in names for candidate in group):
+        if all(
+            module_exists(candidate)
+            for candidate in group
+        ):
             targets = list(group)
-            log.info("Detected LoRA targets: %s", targets)
+
+            log.info(
+                "Query and value targets: %s",
+                targets,
+            )
+
             return targets
 
-    # Fall back to query and value projection names.
-    guessed = sorted(
-        name
-        for name in names
-        if any(
-            key in name.lower()
-            for key in ("query", "value", "q_", "v_")
-        )
+    raise ValueError(
+        "Unable to identify attention projections. "
+        "Specify target_modules in ModelConfig."
     )
-
-    if not guessed:
-        raise ValueError(
-            "Could not identify attention projections. "
-            "Specify target_modules in ModelConfig."
-        )
-
-    log.warning("Using inferred LoRA targets: %s", guessed)
-
-    return guessed
 
 
 def resolve_modules_to_save(model) -> list[str]:
-    # Keep classification layers trainable alongside the adapters.
+    """Keep classification layers trainable and save their weights."""
+
     names = {
         name.rsplit(".", 1)[-1]
         for name, _ in model.named_modules()
+        if name
     }
 
     heads = [
-        name for name in KNOWN_HEAD_MODULES
+        name
+        for name in KNOWN_HEAD_MODULES
         if name in names
     ]
 
     if not heads:
         log.warning(
-            "No known classifier head found. Using PEFT defaults."
+            "No recognized classification head found. "
+            "Using PEFT defaults."
         )
 
     return heads
@@ -158,19 +230,30 @@ def resolve_modules_to_save(model) -> list[str]:
 def load_tokenizer(cfg: ModelConfig):
     from transformers import AutoTokenizer
 
-    return AutoTokenizer.from_pretrained(cfg.base_model)
+    tokenizer = AutoTokenizer.from_pretrained(
+        cfg.base_model,
+        use_fast=True,
+    )
+
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        else:
+            raise ValueError(
+                "Tokenizer has no padding or EOS token."
+            )
+
+    log.info(
+        "Tokenizer loaded: %s",
+        cfg.base_model,
+    )
+
+    return tokenizer
 
 
 def load_base_model(cfg: ModelConfig):
     from transformers import AutoModelForSequenceClassification
 
-    if cfg.num_labels != NUM_LABELS:
-        raise ValueError(
-            f"Expected {NUM_LABELS} contract risk labels, "
-            f"received {cfg.num_labels}."
-        )
-
-    # A contract clause can contain multiple risk categories.
     model = AutoModelForSequenceClassification.from_pretrained(
         cfg.base_model,
         num_labels=cfg.num_labels,
@@ -185,97 +268,191 @@ def load_base_model(cfg: ModelConfig):
         None,
     )
 
-    if max_positions is not None and cfg.max_length > max_positions:
+    if (
+        max_positions is not None
+        and cfg.max_length > max_positions
+    ):
         raise ValueError(
             f"Sequence length {cfg.max_length} exceeds "
             f"the model limit of {max_positions}."
         )
 
+    log.info(
+        "Base architecture: %s",
+        model.config.model_type,
+    )
+
+    log.info(
+        "Maximum sequence length: %d",
+        cfg.max_length,
+    )
+
+    log.info(
+        "Number of risk categories: %d",
+        cfg.num_labels,
+    )
+
     return model
 
 
 def count_parameters(model) -> tuple[int, int]:
+    """Return trainable and total parameter counts."""
+
     trainable = sum(
-        p.numel()
-        for p in model.parameters()
-        if p.requires_grad
+        parameter.numel()
+        for parameter in model.parameters()
+        if parameter.requires_grad
     )
 
     total = sum(
-        p.numel()
-        for p in model.parameters()
+        parameter.numel()
+        for parameter in model.parameters()
     )
 
     return trainable, total
 
 
 def parameter_summary(model) -> dict[str, Any]:
-    # Separate adapter parameters from the classification head.
+    """Separate adapter parameters from other trainable layers."""
+
     trainable, total = count_parameters(model)
 
-    if total == 0:
-        raise ValueError("Model contains no parameters.")
+    if total <= 0:
+        raise ValueError(
+            "Model contains no parameters."
+        )
 
     adapter_params = sum(
-        param.numel()
-        for name, param in model.named_parameters()
-        if param.requires_grad and "lora_" in name.lower()
+        parameter.numel()
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+        and "lora_" in name.lower()
     )
 
     other_trainable = trainable - adapter_params
 
+    adapter_layers = sum(
+        1
+        for _, module in model.named_modules()
+        if hasattr(module, "lora_A")
+        and hasattr(module, "lora_B")
+    )
+
     return {
-        "total_parameters": total,
-        "trainable_parameters": trainable,
-        "frozen_parameters": total - trainable,
-        "lora_parameters": adapter_params,
-        "other_trainable_parameters": other_trainable,
-        "trainable_pct": round(100 * trainable / total, 4),
-        "frozen_pct": round(100 * (total - trainable) / total, 4),
+        "total_parameters": int(total),
+        "trainable_parameters": int(trainable),
+        "frozen_parameters": int(total - trainable),
+        "lora_parameters": int(adapter_params),
+        "other_trainable_parameters": int(other_trainable),
+        "adapter_layers": int(adapter_layers),
+        "trainable_pct": round(
+            100 * trainable / total,
+            4,
+        ),
+        "frozen_pct": round(
+            100 * (total - trainable) / total,
+            4,
+        ),
+        "lora_pct": round(
+            100 * adapter_params / total,
+            4,
+        ),
     }
 
 
-def attach_lora(model, cfg: ModelConfig):
-    from peft import LoraConfig, TaskType, get_peft_model
+def validate_lora_model(model):
+    """Check that LoRA and classification layers are trainable."""
 
-    targets = resolve_target_modules(
-        model,
-        cfg.target_modules,
-    )
+    summary = parameter_summary(model)
 
-    heads = resolve_modules_to_save(model)
-
-    lora_config = LoraConfig(
-        task_type=TaskType.SEQ_CLS,
-        r=cfg.lora_r,
-        lora_alpha=cfg.lora_alpha,
-        lora_dropout=cfg.lora_dropout,
-        target_modules=targets,
-        modules_to_save=heads or None,
-        bias="none",
-    )
-
-    peft_model = get_peft_model(model, lora_config)
-
-    summary = parameter_summary(peft_model)
-
-    # Verify that the adapter was attached successfully.
-    if summary["lora_parameters"] == 0:
+    if summary["lora_parameters"] <= 0:
         raise RuntimeError(
-            "No trainable LoRA parameters were found."
+            "No trainable LoRA parameters found."
         )
 
-    if summary["frozen_parameters"] == 0:
+    if summary["frozen_parameters"] <= 0:
         raise RuntimeError(
             "The base model has no frozen parameters."
         )
 
+    if summary["adapter_layers"] <= 0:
+        raise RuntimeError(
+            "No LoRA adapter layers detected."
+        )
+
+    if summary["other_trainable_parameters"] <= 0:
+        raise RuntimeError(
+            "No trainable classification parameters found."
+        )
+
+    if summary["trainable_parameters"] >= summary["total_parameters"]:
+        raise RuntimeError(
+            "The entire model is trainable."
+        )
+
+    return summary
+
+
+def attach_lora(model, cfg: ModelConfig):
+    from peft import (
+        LoraConfig,
+        TaskType,
+        get_peft_model,
+    )
+
+    targets = resolve_target_modules(
+        model,
+        cfg.target_modules,
+        attention_mode=cfg.attention_mode,
+    )
+
+    heads = resolve_modules_to_save(model)
+
+    options = {
+        "task_type": TaskType.SEQ_CLS,
+        "r": cfg.lora_r,
+        "lora_alpha": cfg.lora_alpha,
+        "lora_dropout": cfg.lora_dropout,
+        "target_modules": targets,
+        "modules_to_save": heads or None,
+        "bias": "none",
+        "inference_mode": False,
+    }
+
+    if cfg.use_rslora:
+        supported = inspect.signature(
+            LoraConfig.__init__
+        ).parameters
+
+        if "use_rslora" not in supported:
+            raise RuntimeError(
+                "Installed PEFT version does not support rsLoRA."
+            )
+
+        options["use_rslora"] = True
+
+    lora_config = LoraConfig(**options)
+
+    peft_model = get_peft_model(
+        model,
+        lora_config,
+    )
+
+    summary = validate_lora_model(peft_model)
+
     log.info("Base model: %s", cfg.base_model)
     log.info("LoRA rank: %d", cfg.lora_r)
     log.info("LoRA alpha: %d", cfg.lora_alpha)
-    log.info("LoRA dropout: %.2f", cfg.lora_dropout)
+    log.info("LoRA dropout: %.3f", cfg.lora_dropout)
+    log.info("Attention mode: %s", cfg.attention_mode)
+    log.info("Rank-stabilized LoRA: %s", cfg.use_rslora)
     log.info("Target modules: %s", targets)
     log.info("Classification heads: %s", heads)
+
+    log.info(
+        "Adapter layers: %d",
+        summary["adapter_layers"],
+    )
 
     log.info(
         "Total parameters: %s",
@@ -307,15 +484,93 @@ def attach_lora(model, cfg: ModelConfig):
 
 
 def build_model(cfg: ModelConfig):
-    # Load the tokenizer and attach LoRA to the base model.
+    """Build the tokenizer and parameter-efficient classifier."""
+
     tokenizer = load_tokenizer(cfg)
+
     base_model = load_base_model(cfg)
-    model = attach_lora(base_model, cfg)
+
+    if base_model.config.pad_token_id is None:
+        base_model.config.pad_token_id = (
+            tokenizer.pad_token_id
+        )
+
+    model = attach_lora(
+        base_model,
+        cfg,
+    )
 
     return tokenizer, model
 
 
-# Training argument compatibility
+def verify_forward_pass(model, tokenizer, cfg: ModelConfig):
+    """Run a small inference check before training."""
+
+    import torch
+
+    examples = [
+        (
+            "This agreement shall automatically renew "
+            "for successive one-year periods."
+        ),
+        (
+            "The aggregate liability of either party "
+            "shall not exceed the fees paid."
+        ),
+    ]
+
+    inputs = tokenizer(
+        examples,
+        padding=True,
+        truncation=True,
+        max_length=cfg.max_length,
+        return_tensors="pt",
+    )
+
+    device = next(model.parameters()).device
+
+    inputs = {
+        key: value.to(device)
+        for key, value in inputs.items()
+    }
+
+    was_training = model.training
+
+    model.eval()
+
+    try:
+        with torch.no_grad():
+            outputs = model(**inputs)
+
+        logits = outputs.logits
+
+        expected = (
+            len(examples),
+            cfg.num_labels,
+        )
+
+        if tuple(logits.shape) != expected:
+            raise RuntimeError(
+                f"Expected output shape {expected}, "
+                f"received {tuple(logits.shape)}."
+            )
+
+        if not torch.isfinite(logits).all():
+            raise RuntimeError(
+                "Model generated invalid logits."
+            )
+
+        log.info("Forward pass verification passed.")
+
+        return {
+            "forward_pass": "passed",
+            "output_shape": list(logits.shape),
+            "device": str(device),
+        }
+
+    finally:
+        model.train(was_training)
+
 
 ARG_ALIASES: dict[str, str] = {
     "evaluation_strategy": "eval_strategy",
@@ -338,13 +593,15 @@ def supported_training_arg_names() -> set[str]:
 
 
 def build_training_arguments(**kwargs: Any):
+    """Handle TrainingArguments differences across library versions."""
+
     from transformers import TrainingArguments
 
     supported = supported_training_arg_names()
 
-    resolved: dict[str, Any] = {}
-    renamed: dict[str, str] = {}
-    dropped: list[str] = []
+    resolved = {}
+    renamed = {}
+    dropped = []
 
     for key, value in kwargs.items():
         if key in supported:
@@ -360,18 +617,19 @@ def build_training_arguments(**kwargs: Any):
 
             continue
 
-        # A warmup ratio cannot be converted to an absolute
-        # step count without knowing the training duration.
         if key == "warmup_ratio":
             raise ValueError(
-                "This Transformers version requires warmup_steps. "
-                "Calculate the step count before creating arguments."
+                "Calculate warmup_steps before creating "
+                "training arguments."
             )
 
         dropped.append(key)
 
     if renamed:
-        log.info("Renamed training arguments: %s", renamed)
+        log.info(
+            "Renamed training arguments: %s",
+            renamed,
+        )
 
     if dropped:
         log.warning(
@@ -386,16 +644,22 @@ def build_training_arguments(**kwargs: Any):
 def trainer_kwargs_for_processor(tokenizer) -> dict[str, Any]:
     from transformers import Trainer
 
-    params = inspect.signature(Trainer.__init__).parameters
+    params = inspect.signature(
+        Trainer.__init__
+    ).parameters
 
     if "processing_class" in params:
-        return {"processing_class": tokenizer}
+        return {
+            "processing_class": tokenizer,
+        }
 
     if "tokenizer" in params:
-        return {"tokenizer": tokenizer}
+        return {
+            "tokenizer": tokenizer,
+        }
 
     raise RuntimeError(
-        "Unable to determine the Trainer tokenizer argument."
+        "Unable to determine Trainer tokenizer argument."
     )
 
 
@@ -410,7 +674,8 @@ def _transformers_version() -> str:
 
 
 def environment_report() -> dict[str, str]:
-    # Record library versions and training hardware.
+    """Record Python, hardware and package versions."""
+
     import platform
 
     report = {
@@ -427,6 +692,7 @@ def environment_report() -> dict[str, str]:
         "sklearn",
         "numpy",
         "pandas",
+        "scipy",
     )
 
     for name in packages:
@@ -457,6 +723,10 @@ def environment_report() -> dict[str, str]:
 
         report["cuda_version"] = str(torch.version.cuda)
 
+        report["cpu_threads"] = str(
+            torch.get_num_threads()
+        )
+
     except ImportError:
         report["cuda_available"] = "unavailable"
 
@@ -465,6 +735,9 @@ def environment_report() -> dict[str, str]:
 
 __all__ = [
     "ARG_ALIASES",
+    "FULL_ATTENTION_MODULES",
+    "KNOWN_ATTENTION_MODULES",
+    "KNOWN_HEAD_MODULES",
     "ModelConfig",
     "attach_lora",
     "build_model",
@@ -478,4 +751,6 @@ __all__ = [
     "resolve_target_modules",
     "supported_training_arg_names",
     "trainer_kwargs_for_processor",
+    "validate_lora_model",
+    "verify_forward_pass",
 ]
