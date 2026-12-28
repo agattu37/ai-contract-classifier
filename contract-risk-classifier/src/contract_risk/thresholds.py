@@ -1,22 +1,4 @@
-"""Per-category decision thresholds, tuned on validation data.
-
-The idea in one line: 0.5 is not a decision, it is a default.
-
-A threshold encodes how you trade a missed clause against a wasted minute of
-review. Those costs are wildly different per category. Missing an uncapped
-liability clause can cost more than the contract is worth; a false positive on
-Governing Law costs a reviewer four seconds of glancing at a paragraph. So the
-threshold for Uncapped Liability should sit *below* 0.5 and the one for Governing
-Law can sit at or above it.
-
-Two rules keep this honest:
-  * Thresholds are tuned on the **validation** split and reported on **test**.
-    Tuning on test is how portfolio projects accidentally report a number they
-    could never reproduce.
-  * The objective is F-beta, with beta taken from the category's severity
-    (high severity -> beta=2, recall weighted 4x precision). The weighting comes
-    from the taxonomy, not from whatever makes the chart look best.
-"""
+"""Per-category threshold calibration using validation predictions."""
 
 from __future__ import annotations
 
@@ -32,11 +14,124 @@ from .labels import BY_NAME, LABELS
 
 log = logging.getLogger(__name__)
 
+
+# Candidate thresholds and minimum validation precision.
 DEFAULT_GRID = np.round(np.arange(0.05, 0.96, 0.01), 2)
-# Below this, a "detector" is really just flagging everything. Precision that low
-# makes reviewers stop trusting the tool, which is a worse outcome than a slightly
-# lower recall.
 MIN_ACCEPTABLE_PRECISION = 0.25
+
+
+def _validate_inputs(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    y_true = np.asarray(y_true)
+    probs = np.asarray(probs, dtype=float)
+
+    if y_true.shape != probs.shape:
+        raise ValueError(
+            f"Shape mismatch: {y_true.shape} and {probs.shape}."
+        )
+
+    if y_true.size == 0:
+        raise ValueError("Validation data cannot be empty.")
+
+    if not np.isin(y_true, [0, 1]).all():
+        raise ValueError("Labels must contain binary values.")
+
+    if not np.isfinite(probs).all():
+        raise ValueError("Probabilities contain invalid values.")
+
+    if np.any((probs < 0) | (probs > 1)):
+        raise ValueError("Probabilities must be between 0 and 1.")
+
+    return y_true.astype(int), probs
+
+
+def _validate_grid(grid: Sequence[float]) -> np.ndarray:
+    grid = np.asarray(grid, dtype=float)
+
+    if grid.ndim != 1 or grid.size == 0:
+        raise ValueError("Threshold grid must be a non-empty vector.")
+
+    if not np.isfinite(grid).all():
+        raise ValueError("Threshold grid contains invalid values.")
+
+    if np.any((grid < 0) | (grid > 1)):
+        raise ValueError("Thresholds must be between 0 and 1.")
+
+    return np.unique(grid)
+
+
+def _select_threshold(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    beta: float,
+    grid: Sequence[float],
+    min_precision: float,
+) -> tuple[float, float, str]:
+    y_true, probs = _validate_inputs(y_true, probs)
+    grid = _validate_grid(grid)
+
+    if y_true.ndim != 1:
+        raise ValueError("Expected predictions for a single label.")
+
+    if not np.isfinite(beta) or beta <= 0:
+        raise ValueError("Beta must be positive.")
+
+    if not 0 <= min_precision <= 1:
+        raise ValueError("Minimum precision must be between 0 and 1.")
+
+    # Use the default threshold when validation has no positive examples.
+    if y_true.sum() == 0:
+        return 0.5, 0.0, "no_positive_examples"
+
+    best_threshold = None
+    best_score = -1.0
+
+    for threshold in grid:
+        pred = (probs > threshold).astype(int)
+
+        tp = int(((y_true == 1) & (pred == 1)).sum())
+        fp = int(((y_true == 0) & (pred == 1)).sum())
+
+        if tp + fp == 0:
+            continue
+
+        precision = tp / (tp + fp)
+
+        # Apply the precision requirement to every candidate.
+        if precision < min_precision:
+            continue
+
+        score = float(
+            fbeta_score(
+                y_true,
+                pred,
+                beta=beta,
+                zero_division=0,
+            )
+        )
+
+        if score > best_score:
+            best_threshold = float(threshold)
+            best_score = score
+
+    # Record when no candidate satisfies the precision requirement.
+    if best_threshold is None:
+        default_pred = (probs > 0.5).astype(int)
+
+        default_score = float(
+            fbeta_score(
+                y_true,
+                default_pred,
+                beta=beta,
+                zero_division=0,
+            )
+        )
+
+        return 0.5, default_score, "precision_floor_unmet"
+
+    return best_threshold, best_score, "tuned"
 
 
 def tune_threshold_for_label(
@@ -46,23 +141,16 @@ def tune_threshold_for_label(
     grid: Sequence[float] = DEFAULT_GRID,
     min_precision: float = MIN_ACCEPTABLE_PRECISION,
 ) -> tuple[float, float]:
-    """Best threshold for one label by F-beta, subject to a precision floor."""
-    if y_true.sum() == 0:
-        return 0.5, 0.0
+    # Select the threshold that maximizes validation F-beta.
+    threshold, score, _ = _select_threshold(
+        y_true,
+        probs,
+        beta,
+        grid,
+        min_precision,
+    )
 
-    best_threshold, best_score = 0.5, -1.0
-    for threshold in grid:
-        pred = (probs > threshold).astype(int)
-        tp = int(((y_true == 1) & (pred == 1)).sum())
-        fp = int(((y_true == 0) & (pred == 1)).sum())
-        precision = tp / (tp + fp) if (tp + fp) else 0.0
-        if precision < min_precision and best_score > 0:
-            # Once we are past the useful region, stop widening the net.
-            continue
-        score = fbeta_score(y_true, pred, beta=beta, zero_division=0)
-        if score > best_score:
-            best_threshold, best_score = float(threshold), float(score)
-    return best_threshold, best_score
+    return threshold, score
 
 
 def tune_thresholds(
@@ -71,71 +159,181 @@ def tune_thresholds(
     labels: Sequence[str] = LABELS,
     grid: Sequence[float] = DEFAULT_GRID,
 ) -> dict[str, Any]:
-    """Tune one threshold per label. Returns thresholds plus an audit trail."""
-    y_true = np.asarray(y_true)
-    probs = np.asarray(probs)
-    thresholds: list[float] = []
-    detail: list[dict[str, Any]] = []
+    y_true, probs = _validate_inputs(y_true, probs)
+
+    if y_true.ndim != 2:
+        raise ValueError("Expected a two-dimensional label matrix.")
+
+    if y_true.shape[1] != len(labels):
+        raise ValueError(
+            f"Expected {len(labels)} labels, "
+            f"received {y_true.shape[1]}."
+        )
+
+    if len(set(labels)) != len(labels):
+        raise ValueError("Duplicate label names detected.")
+
+    thresholds = []
+    detail = []
+
     for i, name in enumerate(labels):
-        beta = BY_NAME[name].fbeta
-        threshold, score = tune_threshold_for_label(
-            y_true[:, i], probs[:, i], beta=beta, grid=grid
+        if name not in BY_NAME:
+            raise ValueError(f"Unknown risk category: {name}")
+
+        # Higher severity categories can place more weight on recall.
+        beta = float(BY_NAME[name].fbeta)
+
+        threshold, score, status = _select_threshold(
+            y_true[:, i],
+            probs[:, i],
+            beta,
+            grid,
+            MIN_ACCEPTABLE_PRECISION,
         )
+
+        pred = (probs[:, i] > threshold).astype(int)
+        actual = y_true[:, i]
+
+        tp = int(((actual == 1) & (pred == 1)).sum())
+        fp = int(((actual == 0) & (pred == 1)).sum())
+        fn = int(((actual == 1) & (pred == 0)).sum())
+
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+
         thresholds.append(threshold)
-        detail.append(
-            {
-                "label": name,
-                "severity": BY_NAME[name].severity,
-                "beta": beta,
-                "threshold": threshold,
-                "fbeta_on_validation": score,
-                "support": int(y_true[:, i].sum()),
-            }
-        )
+
+        detail.append({
+            "label": name,
+            "severity": BY_NAME[name].severity,
+            "beta": beta,
+            "threshold": threshold,
+            "fbeta_on_validation": score,
+            "precision_on_validation": precision,
+            "recall_on_validation": recall,
+            "support": int(actual.sum()),
+            "false_positives": fp,
+            "false_negatives": fn,
+            "status": status,
+        })
+
+        if status != "tuned":
+            log.warning(
+                "%s: using default threshold (%s)",
+                name,
+                status,
+            )
+
         log.info(
-            "%s: threshold %.2f (beta=%.1f, F-beta %.3f)", name, threshold, beta, score
+            "%s: threshold=%.2f, F-beta=%.4f, "
+            "precision=%.4f, recall=%.4f",
+            name,
+            threshold,
+            score,
+            precision,
+            recall,
         )
-    return {"thresholds": thresholds, "labels": list(labels), "detail": detail}
+
+    return {
+        "thresholds": thresholds,
+        "labels": list(labels),
+        "detail": detail,
+        "minimum_precision": MIN_ACCEPTABLE_PRECISION,
+        "validation_samples": int(len(y_true)),
+    }
 
 
-def save_thresholds(result: dict[str, Any], path: str | Path) -> Path:
+def save_thresholds(
+    result: dict[str, Any],
+    path: str | Path,
+) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+    path.write_text(
+        json.dumps(result, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+
+    log.info("Saved thresholds to %s", path)
+
     return path
 
 
 def load_thresholds(
-    path: str | Path, labels: Sequence[str] = LABELS
+    path: str | Path,
+    labels: Sequence[str] = LABELS,
 ) -> list[float]:
-    """Read thresholds back, re-ordered to match the current label order.
-
-    Re-ordering by name rather than trusting position is deliberate: if the
-    taxonomy ever changes, a positional read would silently apply the liability
-    threshold to the governing-law head.
-    """
     path = Path(path)
+
     if not path.exists():
-        log.warning("No tuned thresholds at %s; falling back to 0.5", path)
+        log.warning(
+            "No saved thresholds found at %s. Using 0.5.",
+            path,
+        )
+
         return [0.5] * len(labels)
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    by_name = {d["label"]: d["threshold"] for d in payload["detail"]}
-    missing = [name for name in labels if name not in by_name]
+
+    payload = json.loads(
+        path.read_text(encoding="utf-8")
+    )
+
+    if "detail" not in payload:
+        raise ValueError("Threshold file is missing category details.")
+
+    by_name = {}
+
+    # Match thresholds by label name to preserve category ordering.
+    for entry in payload["detail"]:
+        name = entry["label"]
+        threshold = float(entry["threshold"])
+
+        if name in by_name:
+            raise ValueError(
+                f"Duplicate threshold entry for {name}."
+            )
+
+        if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError(
+                f"Invalid threshold for {name}: {threshold}"
+            )
+
+        by_name[name] = threshold
+
+    missing = [
+        name for name in labels
+        if name not in by_name
+    ]
+
     if missing:
-        log.warning("No tuned threshold for %s; using 0.5 for those", missing)
-    return [float(by_name.get(name, 0.5)) for name in labels]
+        log.warning(
+            "Using default thresholds for missing labels: %s",
+            missing,
+        )
+
+    return [
+        by_name.get(name, 0.5)
+        for name in labels
+    ]
 
 
 def thresholds_markdown(result: dict[str, Any]) -> str:
+    # Generate the threshold table for the evaluation report.
     rows = [
-        "| Risk category | Severity | beta | Tuned threshold | Validation F-beta |",
-        "|---|---|---|---|---|",
+        "| Risk category | Severity | Beta | Threshold | Validation F-beta | Status |",
+        "|---|---|---:|---:|---:|---|",
     ]
-    for d in result["detail"]:
+
+    for entry in result["detail"]:
         rows.append(
-            f"| {d['label']} | {d['severity']} | {d['beta']:.1f} | "
-            f"{d['threshold']:.2f} | {d['fbeta_on_validation']:.3f} |"
+            f"| {entry['label']} "
+            f"| {entry['severity']} "
+            f"| {entry['beta']:.1f} "
+            f"| {entry['threshold']:.2f} "
+            f"| {entry['fbeta_on_validation']:.4f} "
+            f"| {entry.get('status', 'unknown')} |"
         )
+
     return "\n".join(rows)
 
 
