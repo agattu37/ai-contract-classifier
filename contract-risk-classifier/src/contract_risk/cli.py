@@ -194,17 +194,39 @@ def cmd_train(args: argparse.Namespace) -> int:
         save_steps=args.save_steps,
         seed=args.seed,
         fp16=not args.no_fp16,
+        max_pos_weight=args.max_pos_weight,
         early_stopping_patience=args.patience,
         dataloader_num_workers=args.num_workers,
     )
 
+    effective_batch_size = (
+        train_cfg.train_batch_size
+        * train_cfg.gradient_accumulation_steps
+    )
+
     print("\nTraining configuration")
     print(f"Base model: {model_cfg.base_model}")
+    print(f"Maximum length: {model_cfg.max_length}")
     print(f"LoRA rank: {model_cfg.lora_r}")
+    print(f"LoRA alpha: {model_cfg.lora_alpha}")
+    print(f"LoRA dropout: {model_cfg.lora_dropout}")
     print(f"Epochs: {train_cfg.epochs}")
     print(f"Learning rate: {train_cfg.learning_rate}")
     print(f"Batch size: {train_cfg.train_batch_size}")
+    print(f"Evaluation batch size: {train_cfg.eval_batch_size}")
+    print(f"Effective batch size per device: {effective_batch_size}")
+    print(f"Weight decay: {train_cfg.weight_decay}")
+    print(f"Warmup fraction: {train_cfg.warmup_fraction}")
+    print(f"Maximum positive weight: {train_cfg.max_pos_weight}")
+    print("Class weighting: square root of negative/positive ratio")
+    print(f"Early stopping patience: {train_cfg.early_stopping_patience}")
+    print(f"Checkpoint interval: {train_cfg.save_steps}")
     print(f"Seed: {train_cfg.seed}")
+
+    print("\nDataset sizes")
+
+    for name, df in splits.items():
+        print(f"{name}: {len(df):,} samples")
 
     metrics = train(
         splits,
@@ -218,7 +240,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     for key, value in sorted(metrics.items()):
         print(f"{key:<30} {value:.4f}")
 
-    # Keep validation results separate from final test metrics.
+    # Keep validation results separate from test metrics.
     results_dir = Path(args.results_dir)
 
     _save_json(
@@ -237,6 +259,25 @@ def cmd_train(args: argparse.Namespace) -> int:
         print(f"Trainable: {metadata['trainable_parameters']:,}")
         print(f"Total: {metadata['total_parameters']:,}")
         print(f"Trainable percentage: {metadata['trainable_pct']:.4f}%")
+
+        if metadata.get("best_checkpoint"):
+            print(f"Best checkpoint: {metadata['best_checkpoint']}")
+
+        if metadata.get("best_metric") is not None:
+            print(
+                f"Best validation macro F1: "
+                f"{metadata['best_metric']:.4f}"
+            )
+
+        # Display the class weights used during training.
+        if metadata.get("pos_weights"):
+            print("\nPositive class weights")
+
+            for label, weight in zip(
+                LABELS,
+                metadata["pos_weights"],
+            ):
+                print(f"{label:<32} {weight:.4f}")
 
     print(f"\nAdapter saved to {output_dir}")
 
@@ -347,6 +388,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     print(f"Macro precision: {tuned['precision_macro']:.4f}")
     print(f"Macro recall: {tuned['recall_macro']:.4f}")
 
+    macro_change = tuned["f1_macro"] - default["f1_macro"]
+    micro_change = tuned["f1_micro"] - default["f1_micro"]
+
+    print(f"Macro F1 change: {macro_change:+.4f}")
+    print(f"Micro F1 change: {micro_change:+.4f}")
+
     report_path = results_dir / "evaluation_report.md"
 
     print("\n" + report_path.read_text(encoding="utf-8"))
@@ -447,7 +494,7 @@ def cmd_taxonomy(args: argparse.Namespace) -> int:
 
 
 def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
-    # Shared configuration for training and parameter inspection.
+    # Shared settings for training and parameter inspection.
     parser.add_argument(
         "--base-model",
         default="distilbert-base-uncased",
@@ -489,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--negative-ratio", type=float, default=2.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--plot", action="store_true")
+
     p.set_defaults(func=cmd_prepare_data)
 
     # Baseline evaluation
@@ -506,6 +554,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     _add_model_arguments(p)
+
     p.set_defaults(func=cmd_parameters)
 
     # LoRA fine-tuning
@@ -517,7 +566,21 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_arguments(p)
 
     p.add_argument("--epochs", type=float, default=6.0)
-    p.add_argument("--learning-rate", type=float, default=1e-3)
+
+    p.add_argument(
+        "--learning-rate",
+        type=float,
+        default=3e-4,
+        help="Initial learning rate for fine-tuning",
+    )
+
+    p.add_argument(
+        "--max-pos-weight",
+        type=float,
+        default=8.0,
+        help="Maximum positive weight after square-root scaling",
+    )
+
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--eval-batch-size", type=int, default=32)
 
@@ -530,7 +593,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup-fraction", type=float, default=0.06)
     p.add_argument("--save-steps", type=int, default=100)
-    p.add_argument("--patience", type=int, default=3)
+
+    p.add_argument(
+        "--patience",
+        type=int,
+        default=3,
+        help="Evaluation checks without improvement before stopping",
+    )
+
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--output-dir", default=None)
     p.add_argument("--checkpoint-dir", default="checkpoints")
@@ -546,6 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p.add_argument("--batch-size", type=int, default=32)
+
     p.set_defaults(func=cmd_evaluate)
 
     # ROI estimates
