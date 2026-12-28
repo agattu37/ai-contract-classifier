@@ -1,0 +1,783 @@
+name: Verify Advanced LoRA Configurations
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-lora:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      DATASET_RUN_ID: "52369387758"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: contract-risk-classifier/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "torch>=2.6,<3.0" \
+            --index-url https://download.pytorch.org/whl/cpu
+
+          python -m pip install -r requirements.txt
+
+          python -m pip install \
+            scipy \
+            scikit-learn \
+            pyarrow
+
+          mkdir -p results/lora-verification
+
+          python -m pip freeze \
+            > results/lora-verification/requirements-run.txt
+
+      - name: Check Python syntax
+        run: |
+          python -m compileall -q src/contract_risk
+
+          python -m contract_risk.cli --help
+          python -m contract_risk.cli train --help
+          python -m contract_risk.cli compare-ranks --help
+
+      - name: Download expanded CUAD dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/expanded
+
+          gh run download "$DATASET_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir data/expanded
+
+          echo "Expanded dataset downloaded successfully."
+
+          ls -lh data/expanded
+
+      - name: Verify 12000-sample dataset
+        run: |
+          python -u -m contract_risk.cli \
+            --data-dir data/expanded \
+            --results-dir results/lora-verification \
+            verify-data \
+            --require-expanded
+
+      - name: Verify updated training pipeline
+        run: |
+          python - <<'PY'
+          import json
+          import numpy as np
+
+          from pathlib import Path
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.metrics import labels_matrix
+
+          from contract_risk.train import (
+              TrainConfig,
+              collect_dataset_stats,
+              compute_pos_weights,
+              validate_splits,
+          )
+
+          splits = load_splits("data/expanded")
+
+          validate_splits(splits)
+
+          cfg = TrainConfig()
+
+          stats = collect_dataset_stats(splits)
+
+          weights = compute_pos_weights(
+              splits["train"],
+              cfg.max_pos_weight,
+          )
+
+          assert len(weights) == 10
+          assert np.isfinite(weights).all()
+          assert np.all(weights >= 1.0)
+          assert np.all(weights <= cfg.max_pos_weight)
+
+          assert cfg.learning_rate == 0.0003
+          assert cfg.lr_scheduler_type == "cosine"
+          assert cfg.max_grad_norm == 1.0
+
+          y = labels_matrix(splits["train"])
+
+          expected_weights = np.clip(
+              np.sqrt(
+                  (len(y) - y.sum(axis=0))
+                  / y.sum(axis=0)
+              ),
+              1.0,
+              cfg.max_pos_weight,
+          )
+
+          np.testing.assert_allclose(
+              weights,
+              expected_weights,
+              rtol=1e-5,
+          )
+
+          report = {
+              "training_config": cfg.to_dict(),
+              "dataset_stats": stats,
+              "class_weights": {
+                  label: float(weight)
+                  for label, weight in zip(LABELS, weights)
+              },
+              "total_samples": sum(
+                  len(df) for df in splits.values()
+              ),
+              "training_samples": len(splits["train"]),
+              "validation_samples": len(splits["validation"]),
+              "test_samples": len(splits["test"]),
+              "weighting_verified": True,
+          }
+
+          path = Path(
+              "results/lora-verification/training_config.json"
+          )
+
+          path.write_text(
+              json.dumps(report, indent=2),
+              encoding="utf-8",
+          )
+
+          print("Training pipeline configuration verified.")
+          print("Square-root class weighting verified.")
+          print("Cosine scheduler configured.")
+          print("Gradient clipping configured.")
+
+          for label, weight in zip(LABELS, weights):
+              print(f"{label}: {weight:.4f}")
+          PY
+
+      - name: Compare five LoRA configurations
+        run: |
+          python -u -m contract_risk.cli \
+            --results-dir results/lora-verification \
+            compare-ranks \
+            --base-model distilbert-base-uncased \
+            --max-length 384 \
+            --seed 42
+
+      - name: Verify adapter parameter counts
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          folder = Path("results/lora-verification")
+
+          results = json.loads(
+              (folder / "rank_comparison.json")
+              .read_text(encoding="utf-8")
+          )
+
+          assert results["configurations_checked"] == 5
+
+          expected = {
+              "original_rank16": {
+                  "layers": 12,
+                  "parameters": 294912,
+              },
+              "full_rank8": {
+                  "layers": 24,
+                  "parameters": 294912,
+              },
+              "full_rank16": {
+                  "layers": 24,
+                  "parameters": 589824,
+              },
+              "full_rank32": {
+                  "layers": 24,
+                  "parameters": 1179648,
+              },
+              "rslora_rank16": {
+                  "layers": 24,
+                  "parameters": 589824,
+              },
+          }
+
+          found = set()
+
+          for experiment in results["experiments"]:
+              name = experiment["name"]
+              params = experiment["parameters"]
+              verification = experiment["forward_pass"]
+
+              found.add(name)
+
+              assert name in expected
+
+              assert (
+                  params["adapter_layers"]
+                  == expected[name]["layers"]
+              ), f"Unexpected adapter layer count for {name}"
+
+              assert (
+                  params["lora_parameters"]
+                  == expected[name]["parameters"]
+              ), f"Unexpected LoRA parameter count for {name}"
+
+              assert params["trainable_parameters"] > 0
+              assert params["frozen_parameters"] > 0
+
+              assert (
+                  params["trainable_parameters"]
+                  + params["frozen_parameters"]
+                  == params["total_parameters"]
+              )
+
+              assert (
+                  params["lora_parameters"]
+                  + params["other_trainable_parameters"]
+                  == params["trainable_parameters"]
+              )
+
+              assert verification["forward_pass"] == "passed"
+              assert verification["output_shape"] == [2, 10]
+
+              print(f"\nConfiguration: {name}")
+
+              print(
+                  f"LoRA parameters: "
+                  f"{params['lora_parameters']:,}"
+              )
+
+              print(
+                  f"Trainable percentage: "
+                  f"{params['trainable_pct']:.4f}%"
+              )
+
+              print(
+                  f"Frozen percentage: "
+                  f"{params['frozen_pct']:.4f}%"
+              )
+
+              print("Forward pass passed.")
+
+          assert found == set(expected)
+
+          print("\nAll five configurations verified.")
+          PY
+
+      - name: Run small training compatibility test
+        run: |
+          python -u - <<'PY'
+          import json
+          import time
+          import numpy as np
+          import torch
+
+          from pathlib import Path
+
+          from transformers import set_seed
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.metrics import labels_matrix
+
+          from contract_risk.modeling import (
+              ModelConfig,
+              build_model,
+              parameter_summary,
+          )
+
+          from contract_risk.train import (
+              TrainConfig,
+              build_trainer,
+              compute_pos_weights,
+              save_run,
+              tokenize_splits,
+          )
+
+          set_seed(42)
+
+          splits = load_splits("data/expanded")
+
+          def representative_sample(df, size):
+              y = labels_matrix(df)
+              selected = set()
+
+              for i in range(y.shape[1]):
+                  positive = np.flatnonzero(y[:, i])
+
+                  if len(positive) == 0:
+                      raise ValueError(
+                          f"No positive examples for label {i}"
+                      )
+
+                  selected.update(
+                      positive[:2].tolist()
+                  )
+
+              remaining = [
+                  i for i in range(len(df))
+                  if i not in selected
+              ]
+
+              rng = np.random.default_rng(42)
+
+              extra = rng.choice(
+                  remaining,
+                  size=size - len(selected),
+                  replace=False,
+              )
+
+              selected.update(extra.tolist())
+
+              return (
+                  df.iloc[sorted(selected)]
+                  .reset_index(drop=True)
+              )
+
+          small_splits = {
+              "train": representative_sample(
+                  splits["train"], 64
+              ),
+              "validation": representative_sample(
+                  splits["validation"], 32
+              ),
+          }
+
+          model_cfg = ModelConfig(
+              base_model="distilbert-base-uncased",
+              max_length=384,
+              lora_r=16,
+              lora_alpha=32,
+              lora_dropout=0.05,
+              attention_mode="full",
+              use_rslora=False,
+          )
+
+          train_cfg = TrainConfig(
+              output_dir="models/verification-adapter",
+              checkpoint_dir="checkpoints/verification",
+              epochs=1.0,
+              learning_rate=0.0003,
+              train_batch_size=8,
+              eval_batch_size=16,
+              gradient_accumulation_steps=2,
+              save_steps=2,
+              logging_steps=1,
+              save_total_limit=2,
+              early_stopping_patience=3,
+              dataloader_num_workers=0,
+              fp16=False,
+              seed=42,
+          )
+
+          tokenizer, model = build_model(model_cfg)
+
+          tokenized = tokenize_splits(
+              small_splits,
+              tokenizer,
+              model_cfg,
+          )
+
+          weights = compute_pos_weights(
+              small_splits["train"],
+              train_cfg.max_pos_weight,
+          )
+
+          trainer = build_trainer(
+              tokenized,
+              tokenizer,
+              model,
+              train_cfg,
+              weights,
+          )
+
+          initial_weights = {
+              name: param.detach().cpu().clone()
+              for name, param in model.named_parameters()
+              if param.requires_grad
+              and "lora_" in name.lower()
+          }
+
+          assert initial_weights
+
+          start = time.perf_counter()
+
+          output = trainer.train()
+
+          elapsed = time.perf_counter() - start
+
+          metrics = trainer.evaluate()
+
+          assert trainer.state.global_step > 0
+
+          assert (
+              trainer.state.best_model_checkpoint
+              is not None
+          )
+
+          assert np.isfinite(output.training_loss)
+          assert np.isfinite(metrics["eval_loss"])
+          assert np.isfinite(metrics["eval_f1_macro"])
+
+          updated = sum(
+              1
+              for name, param in model.named_parameters()
+              if name in initial_weights
+              and not torch.equal(
+                  initial_weights[name],
+                  param.detach().cpu(),
+              )
+          )
+
+          assert updated > 0, (
+              "No LoRA weights changed during training."
+          )
+
+          validation_metrics = {
+              key: float(value)
+              for key, value in metrics.items()
+              if isinstance(value, (int, float, np.number))
+          }
+
+          adapter_dir = save_run(
+              trainer,
+              tokenizer,
+              model_cfg,
+              train_cfg,
+              weights,
+              validation_metrics=validation_metrics,
+              elapsed_seconds=elapsed,
+          )
+
+          assert (adapter_dir / "adapter_config.json").is_file()
+          assert (adapter_dir / "run_metadata.json").is_file()
+
+          assert (
+              (adapter_dir / "adapter_model.safetensors").is_file()
+              or (adapter_dir / "adapter_model.bin").is_file()
+          )
+
+          report = {
+              "status": "passed",
+              "training_samples": 64,
+              "validation_samples": 32,
+              "optimizer_steps": int(
+                  trainer.state.global_step
+              ),
+              "updated_adapter_tensors": updated,
+              "training_loss": float(output.training_loss),
+              "validation_loss": float(metrics["eval_loss"]),
+              "elapsed_seconds": round(elapsed, 2),
+              "checkpoint_selection": "passed",
+              "adapter_saved": True,
+              "parameters": parameter_summary(model),
+          }
+
+          Path(
+              "results/lora-verification/training_test.json"
+          ).write_text(
+              json.dumps(
+                  report,
+                  indent=2,
+                  allow_nan=False,
+              ),
+              encoding="utf-8",
+          )
+
+          print("Small training test passed.")
+          print(f"Updated adapter tensors: {updated}")
+          print(f"Training time: {elapsed:.2f} seconds")
+          print("Checkpoint selection verified.")
+          print("Adapter saving verified.")
+          PY
+
+      - name: Verify saved adapter loading
+        run: |
+          python -u - <<'PY'
+          import json
+          import numpy as np
+
+          from pathlib import Path
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.evaluate import predict_split
+          from contract_risk.inference import ContractRiskAnalyzer
+
+          adapter_dir = "models/verification-adapter"
+
+          analyzer = ContractRiskAnalyzer.from_pretrained(
+              adapter_dir
+          )
+
+          splits = load_splits("data/expanded")
+
+          sample = (
+              splits["validation"]
+              .head(8)
+              .reset_index(drop=True)
+          )
+
+          scores = np.asarray(
+              predict_split(
+                  analyzer,
+                  sample,
+                  batch_size=8,
+              )
+          )
+
+          assert scores.shape == (8, 10)
+          assert np.isfinite(scores).all()
+          assert np.all(scores >= 0)
+          assert np.all(scores <= 1)
+
+          report = {
+              "status": "passed",
+              "adapter_reload": True,
+              "inference_samples": 8,
+              "output_shape": list(scores.shape),
+              "finite_predictions": True,
+          }
+
+          Path(
+              "results/lora-verification/adapter_reload.json"
+          ).write_text(
+              json.dumps(report, indent=2),
+              encoding="utf-8",
+          )
+
+          print("Saved adapter reloaded successfully.")
+          print("Inference compatibility verified.")
+          PY
+
+      - name: Generate verification summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          folder = Path("results/lora-verification")
+
+          def load_json(filename):
+              return json.loads(
+                  (folder / filename)
+                  .read_text(encoding="utf-8")
+              )
+
+          ranks = load_json("rank_comparison.json")
+          dataset = load_json("dataset_verification.json")
+          training = load_json("training_config.json")
+          test = load_json("training_test.json")
+          reload_test = load_json("adapter_reload.json")
+
+          cfg = training["training_config"]
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as f:
+
+              f.write("# Advanced LoRA Verification\n\n")
+
+              f.write("## Dataset verification\n\n")
+
+              f.write("| Split | Samples | Contracts |\n")
+              f.write("|---|---:|---:|\n")
+
+              for name, info in dataset["splits"].items():
+                  f.write(
+                      f"| {name.title()} "
+                      f"| {info['samples']:,} "
+                      f"| {info['contracts']:,} |\n"
+                  )
+
+              f.write(
+                  f"\nTotal samples: "
+                  f"**{dataset['total_samples']:,}**\n\n"
+              )
+
+              f.write("## LoRA architecture comparison\n\n")
+
+              f.write(
+                  "| Configuration | Rank | Alpha | "
+                  "Attention | Adapter layers | "
+                  "LoRA parameters | Trainable | Frozen |\n"
+              )
+
+              f.write(
+                  "|---|---:|---:|---|---:|---:|---:|---:|\n"
+              )
+
+              for experiment in ranks["experiments"]:
+                  model = experiment["model_config"]
+                  params = experiment["parameters"]
+
+                  f.write(
+                      f"| {experiment['name']} "
+                      f"| {model['lora_r']} "
+                      f"| {model['lora_alpha']} "
+                      f"| {model['attention_mode']} "
+                      f"| {params['adapter_layers']} "
+                      f"| {params['lora_parameters']:,} "
+                      f"| {params['trainable_pct']:.4f}% "
+                      f"| {params['frozen_pct']:.4f}% |\n"
+                  )
+
+              f.write("\n## Training configuration\n\n")
+
+              f.write("| Setting | Value |\n")
+              f.write("|---|---:|\n")
+
+              f.write(
+                  f"| Learning rate | "
+                  f"{cfg['learning_rate']} |\n"
+              )
+
+              f.write(
+                  f"| Scheduler | "
+                  f"{cfg['lr_scheduler_type']} |\n"
+              )
+
+              f.write(
+                  f"| Gradient clipping | "
+                  f"{cfg['max_grad_norm']} |\n"
+              )
+
+              f.write(
+                  f"| Weight decay | "
+                  f"{cfg['weight_decay']} |\n"
+              )
+
+              f.write(
+                  f"| Maximum positive weight | "
+                  f"{cfg['max_pos_weight']} |\n"
+              )
+
+              f.write(
+                  f"| Early stopping patience | "
+                  f"{cfg['early_stopping_patience']} |\n"
+              )
+
+              f.write("\n## Expanded training class weights\n\n")
+
+              f.write("| Risk category | Weight |\n")
+              f.write("|---|---:|\n")
+
+              for label, weight in training["class_weights"].items():
+                  f.write(
+                      f"| {label} | {weight:.4f} |\n"
+                  )
+
+              f.write("\n## Training compatibility test\n\n")
+
+              f.write("| Check | Result |\n")
+              f.write("|---|---:|\n")
+
+              f.write(
+                  f"| Training status | "
+                  f"{test['status']} |\n"
+              )
+
+              f.write(
+                  f"| Training samples | "
+                  f"{test['training_samples']} |\n"
+              )
+
+              f.write(
+                  f"| Validation samples | "
+                  f"{test['validation_samples']} |\n"
+              )
+
+              f.write(
+                  f"| Optimizer steps | "
+                  f"{test['optimizer_steps']} |\n"
+              )
+
+              f.write(
+                  f"| Updated adapter tensors | "
+                  f"{test['updated_adapter_tensors']} |\n"
+              )
+
+              f.write(
+                  f"| Training loss | "
+                  f"{test['training_loss']:.4f} |\n"
+              )
+
+              f.write(
+                  f"| Validation loss | "
+                  f"{test['validation_loss']:.4f} |\n"
+              )
+
+              f.write(
+                  f"| Training time | "
+                  f"{test['elapsed_seconds']:.2f} seconds |\n"
+              )
+
+              f.write(
+                  f"| Checkpoint selection | "
+                  f"{test['checkpoint_selection']} |\n"
+              )
+
+              f.write(
+                  f"| Adapter reload | "
+                  f"{reload_test['status']} |\n"
+              )
+
+              f.write("\n## Verification checklist\n\n")
+
+              f.write("- ✅ Python syntax verified\n")
+              f.write("- ✅ Expanded dataset verified\n")
+              f.write("- ✅ Contract separation verified\n")
+              f.write("- ✅ Five LoRA configurations initialized\n")
+              f.write("- ✅ Adapter parameter counts verified\n")
+              f.write("- ✅ Forward passes completed\n")
+              f.write("- ✅ Class weighting verified\n")
+              f.write("- ✅ Small training run completed\n")
+              f.write("- ✅ LoRA weight updates confirmed\n")
+              f.write("- ✅ Checkpoint selection verified\n")
+              f.write("- ✅ Adapter saving verified\n")
+              f.write("- ✅ Adapter reloading verified\n")
+              f.write("- ✅ Inference compatibility verified\n")
+
+              f.write(
+                  "\nThis workflow verifies implementation "
+                  "compatibility. Full training and comparative "
+                  "classification evaluation remain pending.\n"
+              )
+          PY
+
+      - name: Upload verification results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: advanced-lora-verification
+          path: contract-risk-classifier/results/lora-verification/
+          retention-days: 30
+          if-no-files-found: warn
