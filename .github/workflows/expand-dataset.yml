@@ -1,0 +1,410 @@
+name: Expand CUAD Dataset
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  expand-dataset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      TOKENIZERS_PARALLELISM: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            numpy \
+            pandas \
+            pyarrow \
+            scikit-learn \
+            datasets
+
+      - name: Verify original dataset
+        run: |
+          python - <<'PY'
+          from contract_risk.data_prep import load_splits
+
+          splits = load_splits("data/processed")
+
+          expected = {
+              "train": 6682,
+              "validation": 1418,
+              "test": 1341,
+          }
+
+          for name, count in expected.items():
+              df = splits[name]
+
+              assert len(df) == count, (
+                  f"Unexpected {name} size: {len(df)}"
+              )
+
+              print(
+                  f"{name}: {len(df):,} samples, "
+                  f"{df['contract_id'].nunique()} contracts"
+              )
+
+          print("Original dataset verified.")
+          PY
+
+      - name: Expand dataset to 12000 samples
+        run: |
+          python -u -m contract_risk.expand_dataset \
+            --data-dir data/processed \
+            --output-dir data/expanded \
+            --target-size 12000 \
+            --hard-share 0.5 \
+            --seed 42
+
+      - name: Verify expanded dataset
+        run: |
+          python - <<'PY'
+          import numpy as np
+          import pandas as pd
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.metrics import labels_matrix
+
+          original = load_splits("data/processed")
+          expanded = load_splits("data/expanded")
+
+          expected = {
+              "train": 9241,
+              "validation": 1418,
+              "test": 1341,
+          }
+
+          contract_ids = {}
+
+          for name, count in expected.items():
+              df = expanded[name]
+
+              assert len(df) == count, (
+                  f"Unexpected {name} size: {len(df)}"
+              )
+
+              assert not df["text"].isna().any()
+              assert not df["contract_id"].isna().any()
+              assert not df["text"].str.strip().eq("").any()
+
+              y = labels_matrix(df)
+
+              assert y.shape == (count, len(LABELS))
+              assert np.isin(y, [0, 1]).all()
+
+              contract_ids[name] = set(
+                  df["contract_id"].astype(str)
+              )
+
+              print(f"{name}: {len(df):,} samples")
+
+          total = sum(len(df) for df in expanded.values())
+
+          assert total == 12000
+
+          assert contract_ids["train"].isdisjoint(
+              contract_ids["validation"]
+          )
+
+          assert contract_ids["train"].isdisjoint(
+              contract_ids["test"]
+          )
+
+          assert contract_ids["validation"].isdisjoint(
+              contract_ids["test"]
+          )
+
+          for name in ("validation", "test"):
+              pd.testing.assert_frame_equal(
+                  original[name].reset_index(drop=True),
+                  expanded[name].reset_index(drop=True),
+                  check_dtype=False,
+              )
+
+          old = original["train"]
+          new = expanded["train"]
+
+          assert old["row_id"].is_unique
+          assert new["row_id"].is_unique
+
+          assert set(old["row_id"]).issubset(
+              set(new["row_id"])
+          )
+
+          retained = (
+              new.set_index("row_id")
+              .loc[old["row_id"]]
+              .reset_index()
+          )
+
+          for column in ("text", "contract_id"):
+              assert (
+                  old[column].tolist()
+                  == retained[column].tolist()
+              )
+
+          np.testing.assert_array_equal(
+              labels_matrix(old),
+              labels_matrix(retained),
+          )
+
+          added = new[
+              ~new["row_id"].isin(old["row_id"])
+          ]
+
+          assert len(added) == 2559
+          assert labels_matrix(added).sum() == 0
+
+          assert set(
+              added["contract_id"].astype(str)
+          ).issubset(
+              set(old["contract_id"].astype(str))
+          )
+
+          def normalize(text):
+              return " ".join(str(text).lower().split())
+
+          original_texts = {
+              normalize(text)
+              for df in original.values()
+              for text in df["text"]
+          }
+
+          added_texts = [
+              normalize(text)
+              for text in added["text"]
+          ]
+
+          assert len(set(added_texts)) == len(added_texts)
+          assert set(added_texts).isdisjoint(original_texts)
+
+          print("Dataset expansion verified.")
+          print(f"Total samples: {total:,}")
+          print(f"Additional samples: {len(added):,}")
+          print("Original training samples preserved.")
+          print("Validation and test sets preserved.")
+          print("No duplicate additions detected.")
+          print("Contract separation checks passed.")
+          PY
+
+      - name: Compare original and expanded baselines
+        run: |
+          python -u - <<'PY'
+          from contract_risk.baselines import (
+              BaselineConfig,
+              run_baselines,
+          )
+          from contract_risk.data_prep import load_splits
+
+          for name, directory in (
+              ("original", "data/processed"),
+              ("expanded", "data/expanded"),
+          ):
+              print(f"Training {name} baseline")
+
+              splits = load_splits(directory)
+
+              results = run_baselines(
+                  splits,
+                  cfg=BaselineConfig(),
+                  out_dir=f"results/expansion/{name}",
+                  eval_split="validation",
+              )
+
+              metrics = results["tfidf_logreg"]["summary"]
+
+              print(f"Macro F1: {metrics['f1_macro']:.4f}")
+              print(f"Micro F1: {metrics['f1_micro']:.4f}")
+          PY
+
+      - name: Generate dataset summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.metrics import labels_matrix
+
+          original = load_splits("data/processed")
+          expanded = load_splits("data/expanded")
+
+          stats = json.loads(
+              Path(
+                  "data/expanded/dataset_stats.json"
+              ).read_text(encoding="utf-8")
+          )
+
+          expansion = stats["expansion"]
+
+          def read_metrics(name):
+              path = Path(
+                  f"results/expansion/{name}/baseline_metrics.json"
+              )
+
+              data = json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+              return data["tfidf_logreg"]["summary"]
+
+          before = read_metrics("original")
+          after = read_metrics("expanded")
+
+          old_total = sum(
+              len(df) for df in original.values()
+          )
+
+          new_total = sum(
+              len(df) for df in expanded.values()
+          )
+
+          increase = 100 * (
+              new_total - old_total
+          ) / old_total
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as f:
+
+              f.write("# Contract Risk Dataset Expansion\n\n")
+
+              f.write("## Dataset comparison\n\n")
+              f.write("| Split | Original | Expanded | Change |\n")
+              f.write("|---|---:|---:|---:|\n")
+
+              for name in ("train", "validation", "test"):
+                  old = len(original[name])
+                  new = len(expanded[name])
+
+                  f.write(
+                      f"| {name.title()} | {old:,} | "
+                      f"{new:,} | {new-old:+,} |\n"
+                  )
+
+              f.write(
+                  f"| **Total** | **{old_total:,}** | "
+                  f"**{new_total:,}** | "
+                  f"**{new_total-old_total:+,}** |\n"
+              )
+
+              f.write(
+                  f"\nDataset growth: **{increase:.2f}%**\n\n"
+              )
+
+              f.write("## Additional training samples\n\n")
+
+              f.write(
+                  f"- Hard negatives: "
+                  f"{expansion['added_hard_negatives']:,}\n"
+              )
+
+              f.write(
+                  f"- Easy negatives: "
+                  f"{expansion['added_easy_negatives']:,}\n"
+              )
+
+              f.write(
+                  f"- Risk categories: {len(LABELS)}\n"
+              )
+
+              f.write("\n## Validation performance\n\n")
+
+              f.write(
+                  "| Metric | Original | Expanded | Change |\n"
+              )
+              f.write("|---|---:|---:|---:|\n")
+
+              metrics = [
+                  ("Macro F1", "f1_macro"),
+                  ("Micro F1", "f1_micro"),
+                  ("Macro precision", "precision_macro"),
+                  ("Macro recall", "recall_macro"),
+                  ("mAP", "map_macro"),
+                  ("Subset accuracy", "subset_accuracy"),
+              ]
+
+              for title, key in metrics:
+                  if key in before and key in after:
+                      a = before[key]
+                      b = after[key]
+
+                      if a is None or b is None:
+                          continue
+
+                      f.write(
+                          f"| {title} | {a:.4f} | "
+                          f"{b:.4f} | {b-a:+.4f} |\n"
+                      )
+
+              f.write("\n## Training label distribution\n\n")
+
+              f.write(
+                  "| Risk category | Original | Expanded |\n"
+              )
+              f.write("|---|---:|---:|\n")
+
+              old_y = labels_matrix(original["train"])
+              new_y = labels_matrix(expanded["train"])
+
+              for i, label in enumerate(LABELS):
+                  f.write(
+                      f"| {label} | "
+                      f"{int(old_y[:, i].sum()):,} | "
+                      f"{int(new_y[:, i].sum()):,} |\n"
+                  )
+
+              f.write("\n## Verification\n\n")
+
+              f.write("- Dataset size verified\n")
+              f.write("- Original training examples preserved\n")
+              f.write("- Validation dataset unchanged\n")
+              f.write("- Test dataset unchanged\n")
+              f.write("- Contract separation verified\n")
+              f.write("- Additional samples deduplicated\n")
+              f.write("- Baselines evaluated on validation data only\n")
+          PY
+
+      - name: Upload expanded dataset
+        uses: actions/upload-artifact@v5
+        with:
+          name: expanded-cuad-dataset
+          path: contract-risk-classifier/data/expanded/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload baseline comparison
+        uses: actions/upload-artifact@v5
+        with:
+          name: dataset-expansion-results
+          path: contract-risk-classifier/results/expansion/
+          retention-days: 30
+          if-no-files-found: error
