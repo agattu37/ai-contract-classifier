@@ -1,0 +1,735 @@
+name: Optimize Expanded LoRA and Ensemble
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  optimize-expanded-lora:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      DATASET_RUN_ID: "52369387758"
+      EXPANDED_LORA_RUN_ID: "52389333993"
+      EXPANDED_LORA_ATTEMPT: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: contract-risk-classifier/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "torch>=2.6,<3.0" \
+            --index-url https://download.pytorch.org/whl/cpu
+
+          python -m pip install -r requirements.txt
+
+          python -m pip install \
+            numpy \
+            pandas \
+            scipy \
+            scikit-learn \
+            pyarrow \
+            matplotlib \
+            seaborn
+
+      - name: Verify Python environment
+        run: |
+          python - <<'PY'
+          import torch
+          import transformers
+          import peft
+          import sklearn
+          import pandas
+          import numpy
+          import scipy
+
+          print("PyTorch:", torch.__version__)
+          print("Transformers:", transformers.__version__)
+          print("PEFT:", peft.__version__)
+          print("Scikit-learn:", sklearn.__version__)
+          print("Pandas:", pandas.__version__)
+          print("NumPy:", numpy.__version__)
+          print("SciPy:", scipy.__version__)
+          print("CPU threads:", torch.get_num_threads())
+          print("CUDA available:", torch.cuda.is_available())
+          PY
+
+          free -h
+          df -h
+
+      - name: Verify optimization script
+        run: |
+          python -m py_compile optimize_expanded_lora.py
+
+          python - <<'PY'
+          import optimize_expanded_lora as optimization
+
+          combinations = optimization.weight_combinations(4)
+
+          assert len(combinations) == 286
+          assert len(optimization.THRESHOLDS) == 35
+          assert optimization.N_FOLDS == 5
+          assert optimization.NUM_LABELS == 10
+
+          print("Optimization script imported successfully.")
+          print("Weight combinations:", len(combinations))
+          print("Threshold candidates:", len(optimization.THRESHOLDS))
+          print("Validation folds:", optimization.N_FOLDS)
+          print("Risk categories:", optimization.NUM_LABELS)
+          PY
+
+      - name: Prepare experiment directories
+        run: |
+          mkdir -p data/expanded
+          mkdir -p models/expanded-lora
+          mkdir -p models/original-lora
+          mkdir -p results/expanded-optimization
+
+      - name: Download expanded CUAD dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$DATASET_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir data/expanded
+
+          echo "Expanded dataset downloaded."
+
+          find data/expanded -type f
+
+      - name: Download expanded LoRA adapter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARTIFACT_NAME="expanded-lora-adapter-${EXPANDED_LORA_RUN_ID}-${EXPANDED_LORA_ATTEMPT}"
+
+          gh run download "$EXPANDED_LORA_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT_NAME" \
+            --dir models/expanded-lora
+
+          echo "Expanded LoRA adapter downloaded."
+
+          find models/expanded-lora -type f
+
+      - name: Locate original LoRA training run
+        id: original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ORIGINAL_RUN_ID=$(
+            gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow train-evaluate.yml \
+              --branch main \
+              --status success \
+              --limit 100 \
+              --json databaseId,number \
+              --jq '.[] | select(.number == 3) | .databaseId' \
+              | head -n 1
+          ) || ORIGINAL_RUN_ID=""
+
+          if [ -n "$ORIGINAL_RUN_ID" ]; then
+            echo "Found original LoRA run: $ORIGINAL_RUN_ID"
+            echo "run_id=$ORIGINAL_RUN_ID" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Original LoRA run #3 could not be located."
+            echo "run_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download original LoRA adapter
+        if: steps.original.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_RUN_ID: ${{ steps.original.outputs.run_id }}
+        run: |
+          if gh run download "$ORIGINAL_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name trained-lora-adapter \
+            --dir models/original-lora
+          then
+            echo "Original LoRA adapter downloaded."
+            find models/original-lora -type f
+          else
+            echo "::warning::Original adapter unavailable or expired."
+          fi
+
+      - name: Verify expanded dataset
+        run: |
+          python -u -m contract_risk.cli \
+            --data-dir data/expanded \
+            --results-dir results/expanded-optimization \
+            verify-data \
+            --require-expanded
+
+      - name: Verify trained LoRA adapters
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          expanded = Path("models/expanded-lora")
+          original = Path("models/original-lora")
+
+          required = [
+              "adapter_config.json",
+              "adapter_model.safetensors",
+              "run_metadata.json",
+          ]
+
+          for filename in required:
+              path = expanded / filename
+
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise FileNotFoundError(
+                      f"Missing expanded adapter file: {path}"
+                  )
+
+          metadata = json.loads(
+              (expanded / "run_metadata.json").read_text()
+          )
+
+          config = metadata["model_config"]
+
+          assert config["lora_r"] == 16
+          assert config["lora_alpha"] == 32
+          assert config["attention_mode"] == "full"
+
+          assert metadata["adapter_layers"] == 24
+          assert metadata["lora_parameters"] == 589824
+          assert metadata["trainable_parameters"] == 1188106
+          assert metadata["total_parameters"] == 68149268
+
+          assert metadata["dataset_stats"]["train"]["samples"] == 9241
+          assert metadata["dataset_stats"]["validation"]["samples"] == 1418
+
+          print("Expanded adapter verified.")
+          print("Base model:", config["base_model"])
+          print("LoRA rank:", config["lora_r"])
+          print("LoRA alpha:", config["lora_alpha"])
+          print("Attention mode:", config["attention_mode"])
+          print("Adapter layers:", metadata["adapter_layers"])
+          print("LoRA parameters:", metadata["lora_parameters"])
+          print("Trainable parameters:", metadata["trainable_parameters"])
+          print("Frozen percentage:", metadata.get("frozen_pct"))
+
+          original_available = (
+              (original / "adapter_config.json").is_file()
+              and (
+                  (original / "adapter_model.safetensors").is_file()
+                  or (original / "adapter_model.bin").is_file()
+              )
+          )
+
+          if original_available:
+              print("Original adapter located.")
+          else:
+              print("Continuing without original adapter.")
+
+          with open(os.environ["GITHUB_ENV"], "a") as file:
+              file.write(
+                  f"ORIGINAL_AVAILABLE={str(original_available).lower()}\n"
+              )
+          PY
+
+      - name: Run expanded LoRA optimization
+        timeout-minutes: 65
+        run: |
+          set -o pipefail
+
+          EXTRA_ARGS=()
+
+          if [ "$ORIGINAL_AVAILABLE" = "true" ]; then
+            EXTRA_ARGS+=(
+              --original-adapter models/original-lora
+            )
+
+            echo "Evaluating four classifiers."
+            echo "Searching 286 ensemble weight combinations."
+          else
+            echo "Evaluating three classifiers."
+            echo "Searching 66 ensemble weight combinations."
+          fi
+
+          python -u optimize_expanded_lora.py \
+            --data-dir data/expanded \
+            --expanded-adapter models/expanded-lora \
+            --out-dir results/expanded-optimization \
+            --batch-size 16 \
+            "${EXTRA_ARGS[@]}" \
+            2>&1 | tee results/expanded-optimization/optimization.log
+
+      - name: Verify optimization results
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          from pathlib import Path
+
+          import numpy as np
+          import pandas as pd
+
+          results = Path("results/expanded-optimization")
+
+          required = [
+              "validation_metrics.json",
+              "selected_configuration.json",
+              "validation_folds.json",
+              "category_metrics.json",
+              "expanded_lora_metrics.json",
+              "experiment_metadata.json",
+              "category_metrics.csv",
+              "expanded_lora_metrics.csv",
+              "model_comparison.csv",
+              "classification_errors.csv",
+              "expanded_lora_errors.csv",
+              "optimization_report.md",
+              "validation_scores.npz",
+              "grouped_validation_predictions.npz",
+          ]
+
+          for filename in required:
+              path = results / filename
+
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise FileNotFoundError(
+                      f"Missing result: {filename}"
+                  )
+
+              print(f"Verified {filename}")
+
+          metrics = json.loads(
+              (results / "validation_metrics.json").read_text()
+          )
+
+          config = json.loads(
+              (results / "selected_configuration.json").read_text()
+          )
+
+          metadata = json.loads(
+              (results / "experiment_metadata.json").read_text()
+          )
+
+          folds = json.loads(
+              (results / "validation_folds.json").read_text()
+          )
+
+          categories = json.loads(
+              (results / "category_metrics.json").read_text()
+          )
+
+          assert metadata["training_samples"] == 9241
+          assert metadata["validation_samples"] == 1418
+          assert metadata["folds"] == 5
+          assert metadata["test_predictions_generated"] is False
+
+          assert len(categories) == 10
+          assert len(config["thresholds"]) == 10
+
+          weights = config["weights"]
+
+          assert math.isclose(
+              sum(weights.values()),
+              1.0,
+              abs_tol=1e-8,
+          )
+
+          assert all(
+              0 <= weight <= 1
+              for weight in weights.values()
+          )
+
+          assert all(
+              0 <= value <= 1
+              for value in config["thresholds"].values()
+          )
+
+          original_available = (
+              os.environ.get("ORIGINAL_AVAILABLE") == "true"
+          )
+
+          expected_strategies = 10 if original_available else 8
+          expected_combinations = 286 if original_available else 66
+
+          assert len(metrics) == expected_strategies
+          assert config["weight_combinations"] == expected_combinations
+
+          for name, row in metrics.items():
+              for key in [
+                  "f1_macro",
+                  "f1_micro",
+                  "f1_weighted",
+                  "precision_macro",
+                  "recall_macro",
+                  "map_macro",
+                  "subset_accuracy",
+              ]:
+                  assert math.isfinite(row[key])
+                  assert 0 <= row[key] <= 1
+
+              assert row["false_positives"] >= 0
+              assert row["false_negatives"] >= 0
+
+              assert len(folds[name]) == 5
+
+              held_out = sum(
+                  fold["held_out_samples"]
+                  for fold in folds[name]
+              )
+
+              assert held_out == 1418
+
+          with np.load(
+              results / "grouped_validation_predictions.npz"
+          ) as predictions:
+              for name in metrics:
+                  assert predictions[name].shape == (1418, 10)
+                  assert np.isin(
+                      predictions[name],
+                      [0, 1],
+                  ).all()
+
+          comparison = pd.read_csv(
+              results / "model_comparison.csv"
+          )
+
+          print("\nModel comparison")
+          print(comparison.to_string(index=False))
+
+          selected = config["strategy"]
+
+          assert selected in metrics
+
+          assert math.isclose(
+              metrics[selected]["f1_macro"],
+              max(row["f1_macro"] for row in metrics.values()),
+              abs_tol=1e-10,
+          )
+
+          print("\nOptimization completed successfully.")
+          print("Selected strategy:", selected)
+          print("Macro F1:", metrics[selected]["f1_macro"])
+          print("Micro F1:", metrics[selected]["f1_micro"])
+          print("Model weights:", weights)
+          PY
+
+      - name: Generate performance charts
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          import matplotlib
+          matplotlib.use("Agg")
+
+          import matplotlib.pyplot as plt
+          import numpy as np
+          import pandas as pd
+
+          results = Path("results/expanded-optimization")
+
+          comparison = pd.read_csv(
+              results / "model_comparison.csv"
+          )
+
+          categories = pd.read_csv(
+              results / "category_metrics.csv"
+          )
+
+          config = json.loads(
+              (results / "selected_configuration.json").read_text()
+          )
+
+          comparison = comparison.sort_values("f1_macro")
+
+          fig, ax = plt.subplots(figsize=(12, 7))
+
+          colors = [
+              "#16865C"
+              if name == config["strategy"]
+              else "#386CB0"
+              for name in comparison["strategy"]
+          ]
+
+          bars = ax.barh(
+              comparison["strategy"],
+              comparison["f1_macro"] * 100,
+              color=colors,
+          )
+
+          ax.bar_label(
+              bars,
+              fmt="%.2f%%",
+              padding=4,
+          )
+
+          ax.set_xlim(0, 105)
+          ax.set_xlabel("Macro F1 (%)")
+          ax.set_title(
+              "Contract-Grouped Validation Performance"
+          )
+
+          ax.grid(axis="x", alpha=0.2)
+          ax.set_axisbelow(True)
+
+          fig.tight_layout()
+
+          fig.savefig(
+              results / "model_comparison.png",
+              dpi=180,
+              bbox_inches="tight",
+          )
+
+          plt.close(fig)
+
+          categories = categories.sort_values("f1")
+
+          fig, ax = plt.subplots(figsize=(12, 8))
+
+          y = np.arange(len(categories))
+          width = 0.24
+
+          ax.barh(
+              y - width,
+              categories["precision"] * 100,
+              width,
+              label="Precision",
+              color="#386CB0",
+          )
+
+          ax.barh(
+              y,
+              categories["recall"] * 100,
+              width,
+              label="Recall",
+              color="#E69F00",
+          )
+
+          ax.barh(
+              y + width,
+              categories["f1"] * 100,
+              width,
+              label="F1",
+              color="#16865C",
+          )
+
+          ax.set_yticks(y)
+          ax.set_yticklabels(categories["category"])
+          ax.set_xlim(0, 105)
+          ax.set_xlabel("Score (%)")
+
+          ax.set_title(
+              "Grouped Validation Results by Risk Category"
+          )
+
+          ax.legend()
+          ax.grid(axis="x", alpha=0.2)
+          ax.set_axisbelow(True)
+
+          fig.tight_layout()
+
+          fig.savefig(
+              results / "category_performance.png",
+              dpi=180,
+              bbox_inches="tight",
+          )
+
+          plt.close(fig)
+
+          fig, ax = plt.subplots(figsize=(12, 7))
+
+          width = 0.35
+
+          ax.barh(
+              y - width / 2,
+              categories["false_positives"],
+              width,
+              label="False positives",
+              color="#E69F00",
+          )
+
+          ax.barh(
+              y + width / 2,
+              categories["false_negatives"],
+              width,
+              label="False negatives",
+              color="#C44E52",
+          )
+
+          ax.set_yticks(y)
+          ax.set_yticklabels(categories["category"])
+          ax.set_xlabel("Number of errors")
+          ax.set_title("Classification Errors by Risk Category")
+
+          ax.legend()
+          ax.grid(axis="x", alpha=0.2)
+          ax.set_axisbelow(True)
+
+          fig.tight_layout()
+
+          fig.savefig(
+              results / "classification_errors.png",
+              dpi=180,
+              bbox_inches="tight",
+          )
+
+          plt.close(fig)
+
+          print("Generated three performance charts.")
+          PY
+
+      - name: Generate final verification summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          results = Path("results/expanded-optimization")
+
+          metrics = json.loads(
+              (results / "validation_metrics.json").read_text()
+          )
+
+          config = json.loads(
+              (results / "selected_configuration.json").read_text()
+          )
+
+          selected = config["strategy"]
+          best = metrics[selected]
+
+          default = metrics["expanded_lora_default"]
+          tuned = metrics["expanded_lora_tuned"]
+
+          previous_ensemble = 0.7311
+
+          improvement = (
+              best["f1_macro"] - previous_ensemble
+          ) * 100
+
+          threshold_change = (
+              tuned["f1_macro"] - default["f1_macro"]
+          ) * 100
+
+          target_gap = (
+              0.80 - best["f1_macro"]
+          ) * 100
+
+          lines = [
+              "",
+              "---",
+              "",
+              "# Optimization Summary",
+              "",
+              "## Performance comparison",
+              "",
+              "| Metric | Result |",
+              "|---|---:|",
+              f"| Selected strategy | {selected} |",
+              f"| Grouped Macro F1 | {best['f1_macro']:.2%} |",
+              f"| Grouped Micro F1 | {best['f1_micro']:.2%} |",
+              f"| Weighted F1 | {best['f1_weighted']:.2%} |",
+              f"| Macro precision | {best['precision_macro']:.2%} |",
+              f"| Macro recall | {best['recall_macro']:.2%} |",
+              f"| Mean average precision | {best['map_macro']:.2%} |",
+              f"| Subset accuracy | {best['subset_accuracy']:.2%} |",
+              f"| False positives | {best['false_positives']} |",
+              f"| False negatives | {best['false_negatives']} |",
+              "",
+              "## Progress",
+              "",
+              "| Measurement | Result |",
+              "|---|---:|",
+              f"| Expanded LoRA default Macro F1 | {default['f1_macro']:.2%} |",
+              f"| Expanded LoRA tuned Macro F1 | {tuned['f1_macro']:.2%} |",
+              f"| Threshold optimization change | {threshold_change:+.2f} pp |",
+              "| Previous ensemble grouped Macro F1 | 73.11% |",
+              f"| Historical ensemble difference | {improvement:+.2f} pp |",
+              "| Target Macro F1 | 80.00% |",
+              f"| Remaining gap to target | {max(target_gap, 0):.2f} pp |",
+              "",
+              "## Verification checklist",
+              "",
+              "- ✅ Expanded dataset verified",
+              "- ✅ Contract separation verified",
+              "- ✅ Expanded LoRA adapter verified",
+              "- ✅ Adapter predictions checked against training results",
+              "- ✅ Training-only TF-IDF feature fitting",
+              "- ✅ Five contract-grouped validation folds",
+              "- ✅ Per-category threshold optimization",
+              "- ✅ Ensemble weight search completed",
+              "- ✅ Classification errors recorded",
+              "- ✅ Performance charts generated",
+              "- ✅ Test predictions excluded",
+          ]
+
+          if "original_lora_default" in metrics:
+              lines.append(
+                  "- ✅ Original LoRA adapter evaluated"
+              )
+          else:
+              lines.append(
+                  "- ⚠️ Original LoRA adapter unavailable"
+              )
+
+          lines.extend([
+              "",
+              "Results are validation estimates. Independent evaluation "
+              "is still required before reporting final model performance.",
+          ])
+
+          summary = "\n".join(lines)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as file:
+              file.write(summary + "\n")
+
+          (results / "final_summary.md").write_text(
+              summary,
+              encoding="utf-8",
+          )
+
+          print(summary)
+          PY
+
+      - name: Upload optimization results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: expanded-lora-optimization-${{ github.run_id }}-${{ github.run_attempt }}
+          path: contract-risk-classifier/results/expanded-optimization/
+          retention-days: 30
+          if-no-files-found: warn
