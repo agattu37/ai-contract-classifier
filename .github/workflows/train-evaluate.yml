@@ -31,6 +31,10 @@ jobs:
       OMP_NUM_THREADS: "2"
       MKL_NUM_THREADS: "2"
       EPOCHS: ${{ inputs.epochs }}
+      LEARNING_RATE: "0.0003"
+      MAX_POS_WEIGHT: "8.0"
+      PATIENCE: "3"
+      SEED: "42"
 
     steps:
       - name: Checkout repository
@@ -52,7 +56,12 @@ jobs:
           python -m pip install "torch>=2.6,<3.0" --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements.txt
 
-      # Check the prepared CUAD dataset
+      # Check the source files before training
+      - name: Check Python syntax
+        run: |
+          python -m compileall -q src/contract_risk
+
+      # Verify the prepared CUAD dataset
       - name: Verify dataset
         run: |
           python - <<'PY'
@@ -78,18 +87,91 @@ jobs:
               assert "text" in df.columns
               assert "contract_id" in df.columns
               assert not df["contract_id"].isna().any()
+              assert not df["text"].isna().any()
 
               contract_ids[name] = set(
                   df["contract_id"].astype(str)
               )
 
-          assert contract_ids["train"].isdisjoint(contract_ids["validation"])
-          assert contract_ids["train"].isdisjoint(contract_ids["test"])
-          assert contract_ids["validation"].isdisjoint(contract_ids["test"])
+          assert contract_ids["train"].isdisjoint(
+              contract_ids["validation"]
+          )
+
+          assert contract_ids["train"].isdisjoint(
+              contract_ids["test"]
+          )
+
+          assert contract_ids["validation"].isdisjoint(
+              contract_ids["test"]
+          )
+
+          total_contracts = len(
+              set().union(*contract_ids.values())
+          )
 
           print("Total samples:", sum(expected.values()))
+          print("Total contracts:", total_contracts)
           print("Risk categories:", len(LABELS))
           print("Contract overlap checks passed.")
+          PY
+
+      # Check class weights before starting the full training run
+      - name: Verify class weighting
+        run: |
+          python - <<'PY'
+          import os
+          import numpy as np
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.metrics import labels_matrix
+          from contract_risk.train import compute_pos_weights
+
+          splits = load_splits("data/processed")
+          train_df = splits["train"]
+
+          max_weight = float(os.environ["MAX_POS_WEIGHT"])
+
+          weights = compute_pos_weights(
+              train_df,
+              max_weight=max_weight,
+          )
+
+          labels = labels_matrix(train_df)
+
+          positives = labels.sum(axis=0).astype(float)
+          negatives = len(labels) - positives
+
+          ratios = np.divide(
+              negatives,
+              positives,
+              out=np.ones_like(positives),
+              where=positives > 0,
+          )
+
+          expected = np.clip(
+              np.sqrt(ratios),
+              1.0,
+              max_weight,
+          )
+
+          assert len(weights) == len(LABELS)
+          assert np.isfinite(weights).all()
+          assert np.all(weights >= 1.0)
+          assert np.all(weights <= max_weight)
+
+          np.testing.assert_allclose(
+              weights,
+              expected,
+              rtol=1e-6,
+          )
+
+          print("Positive class weights")
+
+          for label, weight in zip(LABELS, weights):
+              print(f"{label:<32} {weight:.4f}")
+
+          print("Class weighting checks passed.")
           PY
 
       # Verify the LoRA configuration
@@ -98,11 +180,14 @@ jobs:
           python -m contract_risk.cli \
             --results-dir results/github-run \
             parameters \
+            --base-model distilbert-base-uncased \
             --lora-r 16 \
             --lora-alpha 32 \
-            --lora-dropout 0.1
+            --lora-dropout 0.1 \
+            --max-length 384 \
+            --seed "$SEED"
 
-      # Fine-tune DistilBERT
+      # Fine-tune DistilBERT using square-root class weighting
       - name: Train LoRA model
         run: |
           python -u -m contract_risk.cli \
@@ -114,18 +199,22 @@ jobs:
             --lora-dropout 0.1 \
             --max-length 384 \
             --epochs "$EPOCHS" \
-            --learning-rate 0.001 \
+            --learning-rate "$LEARNING_RATE" \
+            --max-pos-weight "$MAX_POS_WEIGHT" \
             --batch-size 8 \
             --eval-batch-size 16 \
             --gradient-accumulation-steps 4 \
+            --weight-decay 0.01 \
+            --warmup-fraction 0.06 \
             --save-steps 100 \
+            --patience "$PATIENCE" \
             --num-workers 2 \
-            --seed 42 \
+            --seed "$SEED" \
             --no-fp16 \
             --output-dir models/github-adapter \
             --checkpoint-dir checkpoints/github-run
 
-      # Save the adapter before evaluating
+      # Preserve the adapter before running test evaluation
       - name: Upload trained adapter
         uses: actions/upload-artifact@v4
         with:
@@ -142,7 +231,7 @@ jobs:
             --results-dir results/github-run \
             baseline
 
-      # Evaluate the trained model
+      # Generate held-out test predictions
       - name: Evaluate held-out test dataset
         if: inputs.epochs != '1'
         run: |
@@ -152,7 +241,7 @@ jobs:
             evaluate \
             --batch-size 16
 
-      # Display metrics in GitHub Actions
+      # Generate the GitHub Actions report
       - name: Generate evaluation summary
         run: |
           python - <<'PY'
@@ -161,22 +250,119 @@ jobs:
           from pathlib import Path
 
           results = Path("results/github-run")
+          adapter = Path("models/github-adapter")
 
-          with open(results / "parameter_summary.json") as f:
+          with open(
+              results / "parameter_summary.json",
+              encoding="utf-8",
+          ) as f:
               params = json.load(f)["parameters"]
 
-          with open(results / "validation_metrics.json") as f:
+          with open(
+              results / "validation_metrics.json",
+              encoding="utf-8",
+          ) as f:
               validation = json.load(f)
 
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+          with open(
+              adapter / "run_metadata.json",
+              encoding="utf-8",
+          ) as f:
+              metadata = json.load(f)
+
+          config = metadata["train_config"]
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as f:
               f.write("# Contract Risk Classifier\n\n")
 
-              f.write("## Model parameters\n\n")
+              f.write("## Training configuration\n\n")
+              f.write("| Setting | Value |\n")
+              f.write("|---|---:|\n")
+
+              f.write(
+                  f"| Maximum epochs | {config['epochs']} |\n"
+              )
+
+              f.write(
+                  f"| Learning rate | {config['learning_rate']} |\n"
+              )
+
+              f.write(
+                  f"| Maximum positive weight | "
+                  f"{config['max_pos_weight']} |\n"
+              )
+
+              f.write(
+                  f"| Class weighting | "
+                  f"{metadata.get('weighting_method', 'Unknown')} |\n"
+              )
+
+              f.write(
+                  f"| Training batch size | "
+                  f"{config['train_batch_size']} |\n"
+              )
+
+              f.write(
+                  f"| Gradient accumulation | "
+                  f"{config['gradient_accumulation_steps']} |\n"
+              )
+
+              f.write(
+                  f"| Early stopping patience | "
+                  f"{config['early_stopping_patience']} |\n"
+              )
+
+              f.write(
+                  f"| Seed | {config['seed']} |\n"
+              )
+
+              f.write("\n## Model parameters\n\n")
               f.write("| Metric | Value |\n")
               f.write("|---|---:|\n")
-              f.write(f"| Total parameters | {params['total_parameters']:,} |\n")
-              f.write(f"| Trainable parameters | {params['trainable_parameters']:,} |\n")
-              f.write(f"| Trainable percentage | {params['trainable_pct']:.4f}% |\n")
+
+              f.write(
+                  f"| Total parameters | "
+                  f"{params['total_parameters']:,} |\n"
+              )
+
+              f.write(
+                  f"| Trainable parameters | "
+                  f"{params['trainable_parameters']:,} |\n"
+              )
+
+              f.write(
+                  f"| Frozen parameters | "
+                  f"{params['frozen_parameters']:,} |\n"
+              )
+
+              f.write(
+                  f"| LoRA parameters | "
+                  f"{params['lora_parameters']:,} |\n"
+              )
+
+              f.write(
+                  f"| Trainable percentage | "
+                  f"{params['trainable_pct']:.4f}% |\n"
+              )
+
+              f.write(
+                  f"| Frozen percentage | "
+                  f"{params['frozen_pct']:.4f}% |\n"
+              )
+
+              f.write("\n## Positive class weights\n\n")
+              f.write("| Risk category | Weight |\n")
+              f.write("|---|---:|\n")
+
+              for label, weight in zip(
+                  metadata["labels"],
+                  metadata["pos_weights"],
+              ):
+                  f.write(f"| {label} | {weight:.4f} |\n")
 
               f.write("\n## Validation results\n\n")
               f.write("| Metric | Value |\n")
@@ -186,16 +372,36 @@ jobs:
                   if isinstance(value, (float, int)):
                       f.write(f"| {key} | {value:.4f} |\n")
 
+              best_metric = metadata.get("best_metric")
+              best_checkpoint = metadata.get("best_checkpoint")
+
+              if best_metric is not None:
+                  f.write(
+                      f"\nBest validation macro F1: "
+                      f"{best_metric:.4f}\n\n"
+                  )
+
+              if best_checkpoint:
+                  f.write(
+                      f"Selected checkpoint: "
+                      f"`{best_checkpoint}`\n\n"
+                  )
+
               report = results / "evaluation_report.md"
 
-              if report.exists():
+              if os.environ["EPOCHS"] != "1":
+                  if not report.exists():
+                      raise FileNotFoundError(
+                          "Evaluation report was not generated."
+                      )
+
                   f.write("\n")
                   f.write(report.read_text(encoding="utf-8"))
               else:
                   f.write("\nValidation-only training run.\n")
           PY
 
-      # Preserve experiment results
+      # Preserve evaluation results and experiment metadata
       - name: Upload evaluation results
         if: always()
         uses: actions/upload-artifact@v4
