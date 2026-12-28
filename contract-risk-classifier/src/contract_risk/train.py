@@ -32,7 +32,7 @@ class TrainConfig:
     output_dir: str = "models/lora-adapter"
     checkpoint_dir: str = "checkpoints"
     epochs: float = 6.0
-    learning_rate: float = 1e-3
+    learning_rate: float = 3e-4
     train_batch_size: int = 16
     eval_batch_size: int = 32
     gradient_accumulation_steps: int = 2
@@ -43,7 +43,7 @@ class TrainConfig:
     logging_steps: int = 25
     seed: int = 42
     fp16: bool = True
-    max_pos_weight: float = 20.0
+    max_pos_weight: float = 8.0
     early_stopping_patience: int = 3
     dataloader_num_workers: int = 2
 
@@ -170,9 +170,9 @@ def tokenize_splits(
 
 def compute_pos_weights(
     train_df: pd.DataFrame,
-    max_weight: float = 20.0,
+    max_weight: float = 8.0,
 ) -> np.ndarray:
-    # Calculate class weights from training labels only.
+    # Calculate class weights using training labels only.
     if train_df.empty:
         raise ValueError("Training dataset is empty.")
 
@@ -184,12 +184,16 @@ def compute_pos_weights(
     positives = y.sum(axis=0).astype(float)
     negatives = len(y) - positives
 
-    weights = np.divide(
+    ratios = np.divide(
         negatives,
         positives,
         out=np.ones_like(positives),
         where=positives > 0,
     )
+
+    # Square-root weighting reduces the effect of class imbalance
+    # without giving rare categories excessively large weights.
+    weights = np.sqrt(ratios)
 
     for label, count in zip(LABELS, positives):
         if count == 0:
@@ -370,6 +374,7 @@ def save_run(
         "model_config": model_cfg.to_dict(),
         "train_config": train_cfg.to_dict(),
         "pos_weights": [float(w) for w in pos_weights],
+        "weighting_method": "sqrt_class_ratio",
         "trainable_parameters": int(trainable),
         "total_parameters": int(total),
         "frozen_parameters": int(total - trainable),
@@ -460,7 +465,7 @@ def train(
         100 * trainable / total,
     )
 
-    # Keep the test set separate from training and model selection.
+    # Keep the test set separate from model selection.
     training_splits = {
         "train": splits["train"],
         "validation": splits["validation"],
@@ -495,7 +500,7 @@ def train(
 
     trainer.train(resume_from_checkpoint=resume or None)
 
-    # Evaluate the selected checkpoint on validation data.
+    # Evaluate the best checkpoint on the validation set.
     metrics = trainer.evaluate()
 
     validation_metrics = {
