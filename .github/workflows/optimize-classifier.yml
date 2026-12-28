@@ -1,0 +1,392 @@
+name: Optimize Contract Risk Classifier
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  optimize-classifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            numpy \
+            pandas \
+            scipy \
+            scikit-learn \
+            pyarrow
+
+      - name: Find successful dataset expansion
+        id: dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow expand-dataset.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId')
+
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "No successful dataset expansion found."
+            exit 1
+          fi
+
+          echo "Dataset workflow run ID: $RUN_ID"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download expanded CUAD dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DATASET_RUN_ID: ${{ steps.dataset.outputs.run_id }}
+        run: |
+          mkdir -p data/expanded
+
+          gh run download "$DATASET_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir data/expanded
+
+          echo "Downloaded dataset files:"
+          ls -lh data/expanded
+
+      - name: Verify expanded dataset
+        run: |
+          python - <<'PY'
+          import numpy as np
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.metrics import labels_matrix
+
+          splits = load_splits("data/expanded")
+
+          expected = {
+              "train": 9241,
+              "validation": 1418,
+              "test": 1341,
+          }
+
+          contract_ids = {}
+
+          for name, count in expected.items():
+              df = splits[name]
+
+              assert len(df) == count, (
+                  f"Unexpected {name} dataset size"
+              )
+
+              assert not df["text"].isna().any()
+              assert not df["contract_id"].isna().any()
+              assert not df["text"].str.strip().eq("").any()
+
+              labels = labels_matrix(df)
+
+              assert labels.shape == (count, len(LABELS))
+              assert np.isin(labels, [0, 1]).all()
+
+              contract_ids[name] = set(
+                  df["contract_id"].astype(str)
+              )
+
+              print(
+                  f"{name}: {len(df):,} samples, "
+                  f"{len(contract_ids[name])} contracts"
+              )
+
+          assert contract_ids["train"].isdisjoint(
+              contract_ids["validation"]
+          )
+
+          assert contract_ids["train"].isdisjoint(
+              contract_ids["test"]
+          )
+
+          assert contract_ids["validation"].isdisjoint(
+              contract_ids["test"]
+          )
+
+          total = sum(len(df) for df in splits.values())
+
+          assert total == 12000
+          assert len(LABELS) == 10
+
+          print(f"Total samples: {total:,}")
+          print(f"Risk categories: {len(LABELS)}")
+          print("Dataset verification passed.")
+          PY
+
+      - name: Record environment
+        run: |
+          mkdir -p results/optimization
+          python -m pip freeze > results/optimization/requirements-run.txt
+
+      - name: Run 18 classifier experiments
+        run: |
+          python -u -m contract_risk.optimize_classifier \
+            --data-dir data/expanded \
+            --output-dir results/optimization
+
+      - name: Verify optimization results
+        run: |
+          python - <<'PY'
+          import json
+          import numpy as np
+          from pathlib import Path
+
+          directory = Path("results/optimization")
+
+          required = [
+              "optimization_results.json",
+              "best_model_config.json",
+              "optimization_report.md",
+              "validation_predictions.npz",
+              "model_comparison.csv",
+          ]
+
+          for filename in required:
+              path = directory / filename
+
+              assert path.is_file(), f"Missing {filename}"
+              assert path.stat().st_size > 0
+
+              print(f"Verified {filename}")
+
+          results = json.loads(
+              (directory / "optimization_results.json")
+              .read_text(encoding="utf-8")
+          )
+
+          assert len(results["experiments"]) == 18
+          assert results["training_samples"] == 9241
+          assert results["validation_samples"] == 1418
+
+          best = results["best_model"]
+
+          scores = np.load(
+              directory / "validation_predictions.npz",
+              allow_pickle=False,
+          )
+
+          assert scores["scores"].shape == (1418, 10)
+          assert scores["y_true"].shape == (1418, 10)
+          assert scores["thresholds"].shape == (10,)
+          assert np.isfinite(scores["scores"]).all()
+
+          for experiment in results["experiments"]:
+              for mode in ("default", "tuned"):
+                  metrics = experiment[mode]
+
+                  for key in (
+                      "macro_f1",
+                      "micro_f1",
+                      "precision_macro",
+                      "recall_macro",
+                      "map_macro",
+                      "subset_accuracy",
+                  ):
+                      assert 0 <= metrics[key] <= 1
+
+          print("All 18 experiments completed.")
+          print(f"Best classifier: {best['classifier']}")
+          print(f"Features: {best['features']}")
+          print(f"C: {best['C']}")
+
+          print(
+              f"Default Macro F1: "
+              f"{best['default']['macro_f1']:.4f}"
+          )
+
+          print(
+              f"Tuned Macro F1: "
+              f"{best['tuned']['macro_f1']:.4f}"
+          )
+          PY
+
+      - name: Generate optimization summary
+        env:
+          DATASET_RUN_ID: ${{ steps.dataset.outputs.run_id }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path("results/optimization")
+
+          results = json.loads(
+              (directory / "optimization_results.json")
+              .read_text(encoding="utf-8")
+          )
+
+          best = results["best_model"]
+
+          default = best["default"]
+          tuned = best["tuned"]
+
+          previous_macro = 0.7112
+          previous_micro = 0.7368
+
+          report = (
+              directory / "optimization_report.md"
+          ).read_text(encoding="utf-8")
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as f:
+              f.write("# Contract Classifier Optimization\n\n")
+
+              f.write("## Experiment overview\n\n")
+              f.write("| Setting | Value |\n")
+              f.write("|---|---:|\n")
+
+              f.write("| Total dataset | 12,000 |\n")
+              f.write("| Training samples | 9,241 |\n")
+              f.write("| Validation samples | 1,418 |\n")
+              f.write("| Reserved test samples | 1,341 |\n")
+              f.write("| Risk categories | 10 |\n")
+
+              f.write(
+                  f"| Experiments completed | "
+                  f"{len(results['experiments'])} |\n"
+              )
+
+              f.write(
+                  f"| Dataset workflow ID | "
+                  f"{os.environ['DATASET_RUN_ID']} |\n"
+              )
+
+              f.write("\n## Selected configuration\n\n")
+
+              f.write(
+                  f"- Classifier: **{best['classifier']}**\n"
+              )
+
+              f.write(
+                  f"- Feature extraction: **{best['features']}**\n"
+              )
+
+              f.write(
+                  f"- Regularization C: **{best['C']}**\n"
+              )
+
+              f.write("\n## Validation performance\n\n")
+
+              f.write(
+                  "| Metric | Default | Tuned |\n"
+              )
+
+              f.write("|---|---:|---:|\n")
+
+              metrics = [
+                  ("Macro F1", "macro_f1"),
+                  ("Micro F1", "micro_f1"),
+                  ("Weighted F1", "weighted_f1"),
+                  ("Precision", "precision_macro"),
+                  ("Recall", "recall_macro"),
+                  ("Mean average precision", "map_macro"),
+                  ("Subset accuracy", "subset_accuracy"),
+              ]
+
+              for title, key in metrics:
+                  f.write(
+                      f"| {title} "
+                      f"| {default[key] * 100:.2f}% "
+                      f"| {tuned[key] * 100:.2f}% |\n"
+                  )
+
+              f.write(
+                  f"| False positives "
+                  f"| {default['false_positives']} "
+                  f"| {tuned['false_positives']} |\n"
+              )
+
+              f.write(
+                  f"| False negatives "
+                  f"| {default['false_negatives']} "
+                  f"| {tuned['false_negatives']} |\n"
+              )
+
+              f.write("\n## Previous baseline comparison\n\n")
+
+              f.write(
+                  "| Metric | Previous | Selected default "
+                  "| Change (percentage points) |\n"
+              )
+
+              f.write("|---|---:|---:|---:|\n")
+
+              f.write(
+                  f"| Macro F1 "
+                  f"| {previous_macro * 100:.2f}% "
+                  f"| {default['macro_f1'] * 100:.2f}% "
+                  f"| {(default['macro_f1'] - previous_macro) * 100:+.2f} |\n"
+              )
+
+              f.write(
+                  f"| Micro F1 "
+                  f"| {previous_micro * 100:.2f}% "
+                  f"| {default['micro_f1'] * 100:.2f}% "
+                  f"| {(default['micro_f1'] - previous_micro) * 100:+.2f} |\n"
+              )
+
+              f.write(
+                  "\nPrevious scores are from dataset "
+                  "expansion run #1.\n"
+              )
+
+              f.write("\n## Evaluation integrity\n\n")
+
+              f.write("- Contract separation verified\n")
+              f.write("- Training data used for feature fitting\n")
+              f.write("- Validation data used for model selection\n")
+              f.write("- Validation data used for threshold tuning\n")
+              f.write("- Test predictions excluded from optimization\n")
+              f.write("- Tuned validation results require independent evaluation\n")
+
+              f.write("\n---\n\n")
+              f.write(report)
+          PY
+
+      - name: Upload optimization results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: classifier-optimization-results
+          path: contract-risk-classifier/results/optimization/
+          retention-days: 30
+          if-no-files-found: warn
