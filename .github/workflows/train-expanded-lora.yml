@@ -1,0 +1,390 @@
+name: Train Expanded LoRA Classifier
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  train-expanded-lora:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      DATASET_RUN_ID: "52369387758"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: contract-risk-classifier/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "torch>=2.6,<3.0" \
+            --index-url https://download.pytorch.org/whl/cpu
+
+          python -m pip install -r requirements.txt
+          python -m pip install scipy scikit-learn pyarrow
+
+      - name: Check training environment
+        run: |
+          python - <<'PY'
+          import torch
+          import transformers
+          import peft
+          import datasets
+          import accelerate
+
+          print("PyTorch:", torch.__version__)
+          print("Transformers:", transformers.__version__)
+          print("PEFT:", peft.__version__)
+          print("Datasets:", datasets.__version__)
+          print("Accelerate:", accelerate.__version__)
+          print("CPU threads:", torch.get_num_threads())
+          print("CUDA available:", torch.cuda.is_available())
+          PY
+
+          free -h
+          df -h
+
+      - name: Download expanded CUAD dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/expanded
+
+          gh run download "$DATASET_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir data/expanded
+
+          echo "Downloaded dataset files"
+          find data/expanded -type f
+
+      - name: Verify expanded dataset
+        run: |
+          python -u -m contract_risk.cli \
+            --data-dir data/expanded \
+            --results-dir results/expanded-lora \
+            verify-data \
+            --require-expanded
+
+      - name: Train full attention LoRA model
+        timeout-minutes: 310
+        run: |
+          mkdir -p models/expanded-lora
+          mkdir -p checkpoints/expanded-lora
+          mkdir -p results/expanded-lora
+
+          set -o pipefail
+
+          python -u -m contract_risk.cli \
+            --data-dir data/expanded \
+            --results-dir results/expanded-lora \
+            train \
+            --require-expanded \
+            --verify-before-training \
+            --base-model distilbert-base-uncased \
+            --max-length 384 \
+            --lora-r 16 \
+            --lora-alpha 32 \
+            --lora-dropout 0.05 \
+            --attention-mode full \
+            --epochs 2 \
+            --learning-rate 0.0003 \
+            --batch-size 8 \
+            --eval-batch-size 16 \
+            --gradient-accumulation-steps 4 \
+            --max-pos-weight 8 \
+            --weight-decay 0.01 \
+            --warmup-fraction 0.06 \
+            --save-steps 100 \
+            --patience 3 \
+            --num-workers 2 \
+            --seed 42 \
+            --no-fp16 \
+            --output-dir models/expanded-lora \
+            --checkpoint-dir checkpoints/expanded-lora \
+            2>&1 | tee results/expanded-lora/training.log
+
+      - name: Verify trained adapter
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          adapter = Path("models/expanded-lora")
+
+          required = [
+              "adapter_config.json",
+              "adapter_model.safetensors",
+              "run_metadata.json",
+              "validation_metrics.json",
+          ]
+
+          for filename in required:
+              path = adapter / filename
+
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise FileNotFoundError(
+                      f"Missing or empty file: {path}"
+                  )
+
+              print(f"Verified {filename}")
+
+          metadata = json.loads(
+              (adapter / "run_metadata.json").read_text()
+          )
+
+          metrics = json.loads(
+              (adapter / "validation_metrics.json").read_text()
+          )
+
+          assert metadata["trainable_parameters"] > 0
+          assert metadata["total_parameters"] > metadata["trainable_parameters"]
+          assert metadata["lora_parameters"] == 589824
+          assert metadata["adapter_layers"] == 24
+
+          assert metadata["dataset_stats"]["train"]["samples"] == 9241
+          assert metadata["dataset_stats"]["validation"]["samples"] == 1418
+
+          assert metadata["model_config"]["lora_r"] == 16
+          assert metadata["model_config"]["attention_mode"] == "full"
+
+          assert 0 <= metrics["eval_f1_macro"] <= 1
+          assert 0 <= metrics["eval_f1_micro"] <= 1
+
+          print("Training outputs verified.")
+          PY
+
+      - name: Generate training summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          adapter = Path("models/expanded-lora")
+          results = Path("results/expanded-lora")
+
+          results.mkdir(parents=True, exist_ok=True)
+
+          metadata_path = adapter / "run_metadata.json"
+          metrics_path = adapter / "validation_metrics.json"
+
+          lines = [
+              "# Expanded LoRA Contract Risk Classifier",
+              "",
+          ]
+
+          if not metadata_path.exists() or not metrics_path.exists():
+              lines.extend([
+                  "## Training incomplete",
+                  "",
+                  "Final training results are unavailable.",
+                  "Review the training logs and saved checkpoints.",
+              ])
+          else:
+              metadata = json.loads(metadata_path.read_text())
+              metrics = json.loads(metrics_path.read_text())
+
+              model = metadata["model_config"]
+              config = metadata["train_config"]
+              stats = metadata["dataset_stats"]
+
+              lines.extend([
+                  "## Dataset",
+                  "",
+                  "| Split | Samples | Contracts |",
+                  "|---|---:|---:|",
+              ])
+
+              for name in ("train", "validation", "test"):
+                  if name in stats:
+                      row = stats[name]
+                      samples = row["samples"]
+                      contracts = row.get("contracts", "N/A")
+
+                      lines.append(
+                          f"| {name.title()} | {samples:,} | {contracts} |"
+                      )
+
+              lines.extend([
+                  "",
+                  "## Model configuration",
+                  "",
+                  "| Setting | Value |",
+                  "|---|---:|",
+                  f"| Base model | {model['base_model']} |",
+                  f"| LoRA rank | {model['lora_r']} |",
+                  f"| LoRA alpha | {model['lora_alpha']} |",
+                  f"| LoRA dropout | {model['lora_dropout']} |",
+                  f"| Attention mode | {model['attention_mode']} |",
+                  f"| Maximum length | {model['max_length']} |",
+                  f"| Adapter layers | {metadata['adapter_layers']} |",
+                  f"| LoRA parameters | {metadata['lora_parameters']:,} |",
+                  f"| Trainable parameters | {metadata['trainable_parameters']:,} |",
+                  f"| Total parameters | {metadata['total_parameters']:,} |",
+                  f"| Trainable percentage | {metadata['trainable_pct']:.4f}% |",
+                  f"| Frozen percentage | {100 - metadata['trainable_pct']:.4f}% |",
+                  "",
+                  "## Training configuration",
+                  "",
+                  "| Setting | Value |",
+                  "|---|---:|",
+                  f"| Requested epochs | {config['epochs']} |",
+                  f"| Completed epochs | {metadata.get('completed_epochs', 'N/A')} |",
+                  f"| Learning rate | {config['learning_rate']} |",
+                  f"| Batch size | {config['train_batch_size']} |",
+                  f"| Gradient accumulation | {config['gradient_accumulation_steps']} |",
+                  f"| Effective batch size | {config['train_batch_size'] * config['gradient_accumulation_steps']} |",
+                  f"| Weight decay | {config['weight_decay']} |",
+                  f"| Warmup fraction | {config['warmup_fraction']} |",
+                  f"| Scheduler | {metadata.get('scheduler', 'N/A')} |",
+                  f"| Optimizer steps | {metadata.get('optimizer_steps', 'N/A')} |",
+                  f"| Best checkpoint | {metadata.get('best_checkpoint', 'N/A')} |",
+                  "",
+                  "## Validation performance",
+                  "",
+                  "| Metric | Score |",
+                  "|---|---:|",
+              ])
+
+              metric_names = {
+                  "eval_f1_macro": "Macro F1",
+                  "eval_f1_micro": "Micro F1",
+                  "eval_f1_weighted": "Weighted F1",
+                  "eval_precision_macro": "Macro precision",
+                  "eval_recall_macro": "Macro recall",
+                  "eval_map_macro": "Mean average precision",
+                  "eval_subset_accuracy": "Subset accuracy",
+              }
+
+              for key, title in metric_names.items():
+                  if key in metrics:
+                      lines.append(
+                          f"| {title} | {metrics[key] * 100:.2f}% |"
+                      )
+
+              if "eval_loss" in metrics:
+                  lines.append(
+                      f"| Validation loss | {metrics['eval_loss']:.4f} |"
+                  )
+
+              previous = 0.6692
+              current = metrics["eval_f1_macro"]
+              difference = (current - previous) * 100
+
+              lines.extend([
+                  "",
+                  "## Previous LoRA comparison",
+                  "",
+                  "| Metric | Previous | Expanded | Change |",
+                  "|---|---:|---:|---:|",
+                  f"| Validation Macro F1 | {previous:.2%} | {current:.2%} | {difference:+.2f} pp |",
+                  "",
+                  "The previous model used 6,682 training samples.",
+                  "Both scores use default classification thresholds.",
+                  "Training duration and architecture also differ.",
+                  "",
+                  "## Training history",
+                  "",
+                  "| Step | Epoch | Validation loss | Macro F1 | Micro F1 |",
+                  "|---:|---:|---:|---:|---:|",
+              ])
+
+              for row in metadata.get("log_history", []):
+                  if "eval_f1_macro" not in row:
+                      continue
+
+                  step = row.get("step", 0)
+                  epoch = row.get("epoch", 0)
+                  loss = row.get("eval_loss")
+                  macro = row["eval_f1_macro"]
+                  micro = row.get("eval_f1_micro")
+
+                  loss_text = f"{loss:.4f}" if loss is not None else "N/A"
+                  micro_text = f"{micro:.2%}" if micro is not None else "N/A"
+
+                  lines.append(
+                      f"| {step} | {epoch:.2f} | {loss_text} | "
+                      f"{macro:.2%} | {micro_text} |"
+                  )
+
+              lines.extend([
+                  "",
+                  "## Evaluation method",
+                  "",
+                  "- Class weights calculated from training labels.",
+                  "- Checkpoint selection based on validation Macro F1.",
+                  "- Test predictions excluded from this training run.",
+                  "- Independent evaluation remains pending.",
+              ])
+
+          summary = "\n".join(lines)
+
+          (results / "training_summary.md").write_text(
+              summary,
+              encoding="utf-8",
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as file:
+              file.write(summary + "\n")
+
+          print(summary)
+          PY
+
+      - name: Upload expanded LoRA adapter
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: expanded-lora-adapter-${{ github.run_id }}-${{ github.run_attempt }}
+          path: contract-risk-classifier/models/expanded-lora/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload training checkpoints
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: expanded-lora-checkpoints-${{ github.run_id }}-${{ github.run_attempt }}
+          path: contract-risk-classifier/checkpoints/expanded-lora/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload training results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: expanded-lora-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: contract-risk-classifier/results/expanded-lora/
+          retention-days: 30
+          if-no-files-found: warn
