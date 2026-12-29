@@ -1,0 +1,417 @@
+name: DistilBERT LoRA on expanded CUAD
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset_run_id:
+        description: "Run that produced expanded-cuad-dataset"
+        required: true
+        type: string
+        default: "52369387758"
+
+      epochs:
+        description: "Maximum training epochs"
+        required: true
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "4"
+          - "6"
+        default: "4"
+
+      selection:
+        description: "Validation checkpoint selection metric"
+        required: true
+        type: choice
+        options:
+          - "map_macro"
+          - "f1_macro"
+        default: "map_macro"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  train-distilbert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      EPOCHS: ${{ inputs.epochs }}
+      SELECTION: ${{ inputs.selection }}
+      DATASET_RUN: ${{ inputs.dataset_run_id }}
+      RUN_FOLDER: experiments/distilbert-expanded
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download expanded CUAD dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+
+          [[ "$DATASET_RUN" =~ ^[0-9]+$ ]]
+
+          mkdir -p "$RUN_FOLDER/data"
+
+          gh run download "$DATASET_RUN" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir "$RUN_FOLDER/data" || {
+              echo "::error::Check the dataset run ID and artifact expiry."
+              exit 1
+            }
+
+          for name in train validation test; do
+            test -s "$RUN_FOLDER/data/$name.parquet"
+          done
+
+          echo "Dataset downloaded successfully."
+          ls -lh "$RUN_FOLDER/data"
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: contract-risk-classifier/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "torch>=2.6,<3.0" \
+            --index-url https://download.pytorch.org/whl/cpu
+
+          python -m pip install -r requirements.txt
+
+          python -m pip install \
+            safetensors \
+            sentencepiece
+
+      - name: Verify training environment
+        run: |
+          python -m py_compile src/contract_risk/train.py
+
+          python - <<'PY'
+          import torch
+          import transformers
+          import peft
+          import datasets
+          import sklearn
+          import numpy
+          import pandas
+
+          from contract_risk.train import (
+              TrainConfig,
+              validation_diagnostics,
+          )
+
+          print("PyTorch:", torch.__version__)
+          print("Transformers:", transformers.__version__)
+          print("PEFT:", peft.__version__)
+          print("Datasets:", datasets.__version__)
+          print("Scikit-learn:", sklearn.__version__)
+          print("NumPy:", numpy.__version__)
+          print("Pandas:", pandas.__version__)
+
+          cfg = TrainConfig(
+              selection_metric="map_macro",
+              calibrate_thresholds=True,
+          )
+
+          print("Selection metric:", cfg.selection_metric)
+          print("Threshold tuning:", cfg.calibrate_thresholds)
+          print("Training environment verified.")
+          PY
+
+      - name: Verify dataset integrity
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+          from contract_risk.train import validate_splits
+
+          root = Path(os.environ["RUN_FOLDER"])
+          splits = load_splits(root / "data")
+
+          expected = {
+              "train": 9241,
+              "validation": 1418,
+              "test": 1341,
+          }
+
+          validate_splits(splits)
+
+          total = 0
+
+          for name, expected_size in expected.items():
+              df = splits[name]
+
+              if len(df) != expected_size:
+                  raise ValueError(
+                      f"Unexpected {name} size: {len(df)}"
+                  )
+
+              total += len(df)
+
+              print(
+                  f"{name}: {len(df):,} samples, "
+                  f"{df['contract_id'].nunique()} contracts"
+              )
+
+          if total != 12000:
+              raise ValueError("Expected 12,000 samples.")
+
+          print("Total samples:", total)
+          print("Risk categories:", len(LABELS))
+          print("Dataset integrity checks passed.")
+          PY
+
+      - name: Train DistilBERT with LoRA
+        timeout-minutes: 310
+        run: |
+          set -eo pipefail
+
+          python -u - <<'PY' 2>&1 | tee "$RUN_FOLDER/training.log"
+          import json
+          import logging
+          import os
+
+          from pathlib import Path
+
+          import numpy as np
+
+          from contract_risk.data_prep import load_splits
+          from contract_risk.metrics import (
+              build_compute_metrics,
+              labels_matrix,
+          )
+          from contract_risk.modeling import ModelConfig
+          from contract_risk.train import TrainConfig, train
+
+          logging.basicConfig(
+              level=logging.INFO,
+              format="%(asctime)s %(levelname)s %(message)s",
+          )
+
+          root = Path(os.environ["RUN_FOLDER"])
+
+          splits = load_splits(root / "data")
+
+          # Keep the test set separate.
+          training_splits = {
+              "train": splits["train"],
+              "validation": splits["validation"],
+          }
+
+          model_cfg = ModelConfig(
+              base_model="distilbert-base-uncased",
+              max_length=384,
+              lora_r=16,
+              lora_alpha=32,
+              lora_dropout=0.1,
+              target_modules=("q_lin", "v_lin"),
+          )
+
+          train_cfg = TrainConfig(
+              output_dir=str(root / "adapter"),
+              checkpoint_dir=str(root / "checkpoints"),
+              epochs=float(os.environ["EPOCHS"]),
+              learning_rate=0.0003,
+              train_batch_size=8,
+              eval_batch_size=16,
+              gradient_accumulation_steps=4,
+              weight_decay=0.01,
+              warmup_fraction=0.06,
+              max_grad_norm=1.0,
+              lr_scheduler_type="cosine",
+              save_steps=150,
+              save_total_limit=2,
+              logging_steps=25,
+              early_stopping_patience=4,
+              max_pos_weight=8.0,
+              dataloader_num_workers=0,
+              fp16=False,
+              seed=42,
+              selection_metric=os.environ["SELECTION"],
+              calibrate_thresholds=True,
+          )
+
+          # Verify metric availability before training.
+          y = labels_matrix(training_splits["validation"])
+
+          metrics = build_compute_metrics(0.5)(
+              (np.zeros_like(y, dtype=float), y)
+          )
+
+          if train_cfg.selection_metric not in metrics:
+              raise ValueError(
+                  f"Missing metric {train_cfg.selection_metric}. "
+                  f"Available metrics: {list(metrics)}"
+              )
+
+          print("\nTraining configuration")
+          print("Base model:", model_cfg.base_model)
+          print("LoRA rank:", model_cfg.lora_r)
+          print("LoRA alpha:", model_cfg.lora_alpha)
+          print("Maximum length:", model_cfg.max_length)
+          print("Epochs:", train_cfg.epochs)
+          print("Learning rate:", train_cfg.learning_rate)
+          print("Effective batch size:", 32)
+          print("Selection metric:", train_cfg.selection_metric)
+          print("Threshold tuning enabled:", True)
+
+          validation = train(
+              training_splits,
+              model_cfg,
+              train_cfg,
+          )
+
+          print("\nFinal validation metrics")
+
+          for key, value in sorted(validation.items()):
+              print(f"{key}: {value:.6f}")
+
+          output = Path(train_cfg.output_dir)
+
+          report = json.loads(
+              (output / "validation_thresholds_f1.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          metadata = json.loads(
+              (output / "run_metadata.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          summary = [
+              "# DistilBERT LoRA validation report",
+              "",
+              "## Dataset",
+              "",
+              "| Split | Samples |",
+              "|---|---:|",
+              "| Training | 9,241 |",
+              "| Validation | 1,418 |",
+              "| Test | 1,341 |",
+              "| Total | 12,000 |",
+              "",
+              "## Model configuration",
+              "",
+              "| Setting | Value |",
+              "|---|---:|",
+              "| Model | DistilBERT |",
+              "| LoRA rank | 16 |",
+              "| LoRA alpha | 32 |",
+              f"| Maximum epochs | {train_cfg.epochs} |",
+              f"| Completed epochs | {metadata['completed_epochs']:.2f} |",
+              f"| Learning rate | {train_cfg.learning_rate} |",
+              f"| Total parameters | {metadata['total_parameters']:,} |",
+              f"| Trainable parameters | {metadata['trainable_parameters']:,} |",
+              f"| Trainable percentage | {metadata['trainable_pct']:.4f}% |",
+              f"| Frozen percentage | {metadata['frozen_pct']:.4f}% |",
+              f"| Checkpoint metric | {train_cfg.selection_metric} |",
+              "",
+              "## Validation results",
+              "",
+              "| Method | Macro F1 | Micro F1 |",
+              "|---|---:|---:|",
+              f"| Default threshold | {validation['eval_f1_macro']:.2%} | {validation['eval_f1_micro']:.2%} |",
+              f"| Grouped threshold tuning | {report['macro_f1_cross_fitted']:.2%} | {report['micro_f1_cross_fitted']:.2%} |",
+              "",
+              "## Performance by risk category",
+              "",
+              "| Category | Support | Default F1 | Tuned F1 |",
+              "|---|---:|---:|---:|",
+          ]
+
+          for row in report["detail"]:
+              summary.append(
+                  f"| {row['label']} | {row['support']} | "
+                  f"{row['f1_at_0_5']:.2%} | "
+                  f"{row['f1_cross_fitted']:.2%} |"
+              )
+
+          summary.extend([
+              "",
+              "## Evaluation protocol",
+              "",
+              "- Contracts are separated across dataset splits.",
+              "- Class weights are calculated from training samples.",
+              "- Thresholds are checked using five contract groups.",
+              "- All groups share the validation-selected model.",
+              "- The held-out test set remains unscored.",
+              "",
+          ])
+
+          text = "\n".join(summary)
+
+          (root / "validation_report.md").write_text(
+              text,
+              encoding="utf-8",
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as stream:
+              stream.write(text)
+
+          print("\n" + text)
+          print("\nTraining completed successfully.")
+          PY
+
+      - name: Upload trained DistilBERT adapter
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: distilbert-expanded-adapter
+          path: contract-risk-classifier/experiments/distilbert-expanded/adapter/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload validation results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: distilbert-expanded-results
+          path: |
+            contract-risk-classifier/experiments/distilbert-expanded/training.log
+            contract-risk-classifier/experiments/distilbert-expanded/validation_report.md
+            contract-risk-classifier/experiments/distilbert-expanded/adapter/*.json
+            contract-risk-classifier/experiments/distilbert-expanded/adapter/*.csv
+            contract-risk-classifier/experiments/distilbert-expanded/adapter/*.npz
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload training checkpoints
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: distilbert-expanded-checkpoints
+          path: contract-risk-classifier/experiments/distilbert-expanded/checkpoints/
+          retention-days: 14
+          if-no-files-found: warn
