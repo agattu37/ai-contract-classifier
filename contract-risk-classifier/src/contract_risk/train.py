@@ -15,7 +15,12 @@ import numpy as np
 import pandas as pd
 
 from .labels import LABELS, NUM_LABELS
-from .metrics import build_compute_metrics, labels_matrix
+
+from .metrics import (
+    build_compute_metrics,
+    labels_matrix,
+    sigmoid,
+)
 
 from .modeling import (
     ModelConfig,
@@ -59,7 +64,19 @@ class TrainConfig:
     early_stopping_patience: int = 3
     dataloader_num_workers: int = 2
 
+    # Optional checkpoint selection and threshold tuning.
+    selection_metric: str = "f1_macro"
+    calibrate_thresholds: bool = False
+
     def __post_init__(self):
+        if self.selection_metric not in (
+            "f1_macro",
+            "map_macro",
+        ):
+            raise ValueError(
+                "Selection metric must be f1_macro or map_macro."
+            )
+
         if not math.isfinite(self.epochs) or self.epochs <= 0:
             raise ValueError("Epochs must be positive.")
 
@@ -82,10 +99,16 @@ class TrainConfig:
                 "Warmup fraction must be between 0 and 1."
             )
 
-        if self.weight_decay < 0:
-            raise ValueError("Weight decay cannot be negative.")
+        if (
+            not math.isfinite(self.weight_decay)
+            or self.weight_decay < 0
+        ):
+            raise ValueError("Invalid weight decay.")
 
-        if self.max_grad_norm <= 0:
+        if (
+            not math.isfinite(self.max_grad_norm)
+            or self.max_grad_norm <= 0
+        ):
             raise ValueError(
                 "Maximum gradient norm must be positive."
             )
@@ -133,7 +156,7 @@ class TrainConfig:
 
 
 def validate_splits(splits: dict[str, pd.DataFrame]) -> None:
-    """Verify dataset structure and contract separation."""
+    """Verify dataset structure, labels and contract separation."""
 
     for name in ("train", "validation"):
         if name not in splits or splits[name].empty:
@@ -148,6 +171,7 @@ def validate_splits(splits: dict[str, pd.DataFrame]) -> None:
             "text",
             "labels",
             "contract_id",
+            *LABELS,
         }
 
         missing = required - set(df.columns)
@@ -172,11 +196,22 @@ def validate_splits(splits: dict[str, pd.DataFrame]) -> None:
                 f"Missing contract IDs in {name}."
             )
 
-        contract_ids[name] = set(
-            df["contract_id"].astype(str)
-        )
+        ids = df["contract_id"].astype(str).str.strip()
 
-        labels = labels_matrix(df)
+        if ids.eq("").any():
+            raise ValueError(
+                f"Empty contract IDs in {name}."
+            )
+
+        contract_ids[name] = set(ids)
+
+        # Check raw values before integer conversion.
+        labels = df[list(LABELS)].to_numpy()
+
+        if df[list(LABELS)].isna().any().any():
+            raise ValueError(
+                f"Missing label values in {name}."
+            )
 
         if labels.shape != (len(df), NUM_LABELS):
             raise ValueError(
@@ -188,6 +223,17 @@ def validate_splits(splits: dict[str, pd.DataFrame]) -> None:
             raise ValueError(
                 f"Invalid label values in {name}."
             )
+
+        # Confirm that training vectors and named columns agree.
+        if len(df):
+            vectors = np.asarray(
+                df["labels"].tolist()
+            )
+
+            if not np.array_equal(vectors, labels):
+                raise ValueError(
+                    f"Label order mismatch in {name}."
+                )
 
         if name == "train":
             counts = labels.sum(axis=0)
@@ -228,7 +274,7 @@ def tokenize_splits(
     tokenizer,
     model_cfg: ModelConfig,
 ):
-    """Tokenize clause text using dynamic padding."""
+    """Tokenize contract clauses using dynamic padding."""
 
     from datasets import Dataset
 
@@ -275,7 +321,7 @@ def compute_pos_weights(
     train_df: pd.DataFrame,
     max_weight: float = 8.0,
 ) -> np.ndarray:
-    """Calculate square-root class weights from training labels."""
+    """Calculate square-root class weights from training data."""
 
     if train_df.empty:
         raise ValueError("Training dataset is empty.")
@@ -501,14 +547,16 @@ def build_trainer(
         total_steps,
     )
 
-    log.info(
-        "Warmup steps: %d",
-        warmup_steps,
-    )
+    log.info("Warmup steps: %d", warmup_steps)
 
     log.info(
         "Checkpoint interval: %d",
         checkpoint_interval,
+    )
+
+    log.info(
+        "Checkpoint selection metric: %s",
+        cfg.selection_metric,
     )
 
     log.info(
@@ -561,7 +609,7 @@ def build_trainer(
 
         load_best_model_at_end=True,
 
-        metric_for_best_model="f1_macro",
+        metric_for_best_model=cfg.selection_metric,
         greater_is_better=True,
 
         report_to="none",
@@ -638,7 +686,7 @@ def build_trainer(
 def collect_dataset_stats(
     splits: dict[str, pd.DataFrame],
 ) -> dict[str, Any]:
-    """Collect dataset sizes and training label counts."""
+    """Collect dataset sizes and label counts."""
 
     stats = {}
 
@@ -708,7 +756,7 @@ def extract_evaluation_history(
 
 
 def _json_safe(value):
-    """Convert training metadata to valid JSON values."""
+    """Convert training metadata into JSON-compatible values."""
 
     if isinstance(value, dict):
         return {
@@ -751,6 +799,339 @@ def _write_json(path: Path, data):
             default=str,
         ),
         encoding="utf-8",
+    )
+
+
+def _fit_cutoffs(
+    y: np.ndarray,
+    scores: np.ndarray,
+) -> np.ndarray:
+    """Find the highest-F1 decision threshold for each category."""
+
+    cutoffs = np.full(
+        y.shape[1],
+        0.5,
+        dtype=np.float64,
+    )
+
+    for i, (target, values) in enumerate(
+        zip(y.T, scores.T)
+    ):
+        positives = target.sum()
+
+        if positives == 0 or positives == len(target):
+            continue
+
+        order = np.argsort(
+            -values,
+            kind="stable",
+        )
+
+        ranked = values[order]
+
+        # Equal scores must receive equal predictions.
+        ends = np.flatnonzero(
+            np.r_[
+                ranked[:-1] != ranked[1:],
+                True,
+            ]
+        )
+
+        true_positives = np.cumsum(
+            target[order]
+        )[ends]
+
+        f1 = (
+            2.0 * true_positives
+            / (positives + ends + 1)
+        )
+
+        best = ends[int(np.argmax(f1))]
+
+        boundary = float(ranked[best])
+
+        # Match the strict greater-than rule used in metrics.py.
+        cutoffs[i] = max(
+            0.0,
+            float(
+                np.nextafter(
+                    boundary,
+                    -np.inf,
+                )
+            ),
+        )
+
+    return cutoffs
+
+
+def validation_diagnostics(
+    y_true,
+    probabilities,
+    contracts,
+) -> dict:
+    """Evaluate category thresholds using separate contract groups."""
+
+    from sklearn.metrics import (
+        average_precision_score,
+        f1_score,
+    )
+
+    from sklearn.model_selection import GroupKFold
+
+    y = np.asarray(y_true)
+
+    p = np.asarray(
+        probabilities,
+        dtype=np.float64,
+    )
+
+    groups = np.asarray(
+        contracts,
+        dtype=str,
+    )
+
+    if (
+        groups.ndim != 1
+        or y.shape != (len(groups), NUM_LABELS)
+        or p.shape != y.shape
+    ):
+        raise ValueError(
+            "Validation labels, predictions and contracts "
+            "must have matching dimensions."
+        )
+
+    if not np.isin(y, [0, 1]).all():
+        raise ValueError(
+            "Validation labels must be binary."
+        )
+
+    if not np.isfinite(p).all():
+        raise ValueError(
+            "Validation probabilities must be finite."
+        )
+
+    if np.any((p < 0) | (p > 1)):
+        raise ValueError(
+            "Validation probabilities must be in [0, 1]."
+        )
+
+    n_folds = min(
+        5,
+        len(np.unique(groups)),
+    )
+
+    if n_folds < 2:
+        raise ValueError(
+            "At least two validation contracts are required."
+        )
+
+    held_out = np.zeros_like(
+        y,
+        dtype=bool,
+    )
+
+    splitter = GroupKFold(
+        n_splits=n_folds,
+    )
+
+    # Fit thresholds on other validation contracts.
+    # The model itself is shared across all folds.
+    for fit, check in splitter.split(
+        p,
+        y,
+        groups,
+    ):
+        cutoffs = _fit_cutoffs(
+            y[fit],
+            p[fit],
+        )
+
+        held_out[check] = (
+            p[check] > cutoffs
+        )
+
+    # Candidate thresholds for a future test evaluation.
+    final = _fit_cutoffs(y, p)
+
+    default = p > 0.5
+
+    base_f1 = f1_score(
+        y,
+        default,
+        average=None,
+        zero_division=0,
+    )
+
+    tuned_f1 = f1_score(
+        y,
+        held_out,
+        average=None,
+        zero_division=0,
+    )
+
+    detail = []
+
+    for i, name in enumerate(LABELS):
+        support = int(y[:, i].sum())
+
+        average_precision = None
+
+        if support:
+            average_precision = float(
+                average_precision_score(
+                    y[:, i],
+                    p[:, i],
+                )
+            )
+
+        row = {
+            "label": name,
+            "threshold": float(final[i]),
+            "support": support,
+            "average_precision": average_precision,
+            "max_probability": float(
+                p[:, i].max()
+            ),
+            "flags_at_0_5": int(
+                default[:, i].sum()
+            ),
+            "flags_cross_fitted": int(
+                held_out[:, i].sum()
+            ),
+            "f1_at_0_5": float(
+                base_f1[i]
+            ),
+            "f1_cross_fitted": float(
+                tuned_f1[i]
+            ),
+        }
+
+        detail.append(row)
+
+        log.info(
+            "%s | Default F1 %.4f | Tuned F1 %.4f",
+            name,
+            base_f1[i],
+            tuned_f1[i],
+        )
+
+    return {
+        "split": "validation",
+        "method": (
+            "Per-label F1 with contract-grouped thresholds"
+        ),
+        "folds": n_folds,
+        "scope": (
+            "Only thresholds are cross-fitted. "
+            "Checkpoint selected on validation."
+        ),
+        "labels": list(LABELS),
+        "thresholds": final.tolist(),
+        "macro_f1_at_0_5": float(
+            base_f1.mean()
+        ),
+        "macro_f1_cross_fitted": float(
+            tuned_f1.mean()
+        ),
+        "micro_f1_cross_fitted": float(
+            f1_score(
+                y,
+                held_out,
+                average="micro",
+                zero_division=0,
+            )
+        ),
+        "detail": detail,
+    }
+
+
+def _save_diagnostics(
+    output,
+    df: pd.DataFrame,
+    out_dir: Path,
+) -> None:
+    """Save validation predictions and threshold analysis."""
+
+    logits = output.predictions
+
+    if isinstance(logits, tuple):
+        logits = logits[0]
+
+    if not np.isfinite(logits).all():
+        raise ValueError(
+            "Non-finite validation logits."
+        )
+
+    y = labels_matrix(df)
+
+    if not np.array_equal(
+        y,
+        output.label_ids,
+    ):
+        raise ValueError(
+            "Validation label order mismatch."
+        )
+
+    probabilities = sigmoid(
+        np.asarray(logits)
+    )
+
+    groups = (
+        df["contract_id"]
+        .astype(str)
+        .str.strip()
+        .to_numpy(dtype=str)
+    )
+
+    report = validation_diagnostics(
+        y,
+        probabilities,
+        groups,
+    )
+
+    if not math.isclose(
+        report["macro_f1_at_0_5"],
+        output.metrics["eval_f1_macro"],
+        abs_tol=1e-6,
+    ):
+        raise ValueError(
+            "Saved predictions disagree with Trainer F1."
+        )
+
+    row_ids = (
+        df["row_id"]
+        if "row_id" in df
+        else df.index
+    )
+
+    np.savez_compressed(
+        out_dir / "validation_predictions.npz",
+        y_true=y,
+        probabilities=probabilities,
+        labels=np.asarray(LABELS, dtype=str),
+        contract_ids=groups,
+        row_ids=np.asarray(row_ids, dtype=str),
+        predictions=(probabilities > 0.5).astype(int),
+    )
+
+    _write_json(
+        out_dir / "validation_thresholds_f1.json",
+        report,
+    )
+
+    log.info(
+        "Default validation macro F1: %.4f",
+        report["macro_f1_at_0_5"],
+    )
+
+    log.info(
+        "Cross-fitted validation macro F1: %.4f",
+        report["macro_f1_cross_fitted"],
+    )
+
+    log.info(
+        "Cross-fitted validation micro F1: %.4f",
+        report["micro_f1_cross_fitted"],
     )
 
 
@@ -839,13 +1220,19 @@ def save_run(
             summary["other_trainable_parameters"]
         ),
 
-        "adapter_layers": (
-            summary["adapter_layers"]
+        "adapter_layers": summary.get(
+            "adapter_layers"
         ),
 
         "trainable_pct": summary["trainable_pct"],
         "frozen_pct": summary["frozen_pct"],
-        "lora_pct": summary["lora_pct"],
+
+        "lora_pct": summary.get(
+            "lora_pct",
+            100
+            * summary["lora_parameters"]
+            / summary["total_parameters"],
+        ),
 
         "effective_batch_size": effective_batch_size,
 
@@ -875,7 +1262,11 @@ def save_run(
 
         "best_metric": trainer.state.best_metric,
 
-        "selection_metric": "validation_macro_f1",
+        "selection_metric": (
+            "validation_macro_f1"
+            if train_cfg.selection_metric == "f1_macro"
+            else "validation_macro_average_precision"
+        ),
 
         "environment": environment_report(),
 
@@ -962,7 +1353,7 @@ def train(
     train_cfg: TrainConfig | None = None,
     resume: bool = False,
 ) -> dict[str, Any]:
-    """Fine-tune LoRA adapters using training and validation data."""
+    """Fine-tune LoRA using separate training and validation data."""
 
     from transformers import set_seed
 
@@ -972,6 +1363,19 @@ def train(
     set_seed(train_cfg.seed)
 
     validate_splits(splits)
+
+    if train_cfg.calibrate_thresholds:
+        ids = (
+            splits["validation"]["contract_id"]
+            .astype(str)
+            .str.strip()
+        )
+
+        if ids.nunique() < 2:
+            raise ValueError(
+                "Threshold tuning requires at least "
+                "two validation contracts."
+            )
 
     dataset_stats = collect_dataset_stats(splits)
 
@@ -1005,12 +1409,22 @@ def train(
 
     log.info(
         "Attention mode: %s",
-        model_cfg.attention_mode,
+        getattr(model_cfg, "attention_mode", "auto"),
     )
 
     log.info(
         "Rank-stabilized LoRA: %s",
-        model_cfg.use_rslora,
+        getattr(model_cfg, "use_rslora", False),
+    )
+
+    log.info(
+        "Selection metric: %s",
+        train_cfg.selection_metric,
+    )
+
+    log.info(
+        "Threshold tuning enabled: %s",
+        train_cfg.calibrate_thresholds,
     )
 
     tokenizer, model = build_model(model_cfg)
@@ -1032,7 +1446,7 @@ def train(
         summary["trainable_pct"],
     )
 
-    # The test split is excluded from training and model selection.
+    # Exclude test data from optimization and model selection.
     training_splits = {
         "train": splits["train"],
         "validation": splits["validation"],
@@ -1132,12 +1546,24 @@ def train(
     )
 
     log.info(
-        "Best validation macro F1: %s",
+        "Best validation %s: %s",
+        train_cfg.selection_metric,
         trainer.state.best_metric,
     )
 
-    # Trainer restores the best checkpoint before this evaluation.
-    metrics = trainer.evaluate()
+    # Evaluate the restored best checkpoint.
+    prediction = None
+
+    if train_cfg.calibrate_thresholds:
+        prediction = trainer.predict(
+            tokenized["validation"],
+            metric_key_prefix="eval",
+        )
+
+        metrics = prediction.metrics
+
+    else:
+        metrics = trainer.evaluate()
 
     validation_metrics = {
         key: float(value)
@@ -1148,11 +1574,12 @@ def train(
         )
     }
 
-    required_metrics = (
+    required_metrics = {
         "eval_loss",
         "eval_f1_macro",
         "eval_f1_micro",
-    )
+        "eval_" + train_cfg.selection_metric,
+    }
 
     for key in required_metrics:
         if key not in validation_metrics:
@@ -1182,7 +1609,13 @@ def train(
         validation_metrics["eval_loss"],
     )
 
-    save_run(
+    if "eval_map_macro" in validation_metrics:
+        log.info(
+            "Validation mean average precision: %.4f",
+            validation_metrics["eval_map_macro"],
+        )
+
+    saved_dir = save_run(
         trainer,
         tokenizer,
         model_cfg,
@@ -1197,6 +1630,13 @@ def train(
         ),
     )
 
+    if prediction is not None:
+        _save_diagnostics(
+            prediction,
+            training_splits["validation"],
+            saved_dir,
+        )
+
     return validation_metrics
 
 
@@ -1209,5 +1649,6 @@ __all__ = [
     "save_run",
     "tokenize_splits",
     "validate_splits",
+    "validation_diagnostics",
     "train",
 ]
