@@ -59,21 +59,20 @@ python compare_windows.py data/expanded results/adapter/validation_predictions.n
 python window_stability.py data/expanded results/adapter/validation_predictions.npz
 ```
 
-## Transformer demo and original pipeline
+## Run the SVM demo
 
-The demo uses a LoRA adapter. Its scores and any review-time estimates are separate from the SVM benchmark. In a separate environment, run these commands from `contract-risk-classifier` to prepare the original sampled dataset (9,441 chunks in the original run), train the transformer and launch the demo.
+The Gradio app uses the frozen window SVM. Its bundled NumPy archive contains the vocabulary, inverse document frequencies, coefficients, label names and intercepts. A local launch requires neither the training dataset nor a transformer download.
+
+From `contract-risk-classifier` in a Python 3.11 virtual environment:
 
 ```bash
-python -m pip install -r requirements.txt
-export PYTHONPATH=src
-python -m contract_risk.cli prepare-data --plot
-python -m contract_risk.cli baseline
-python -m contract_risk.cli train
-python -m contract_risk.cli evaluate
+python -m pip install "gradio>=5,<7" scikit-learn==1.8.0 numpy==2.3.5
 python app/app.py
 ```
 
-The [training module](src/contract_risk/train.py) uses weighted binary cross-entropy and supports validation checkpoint selection. The [threshold module](src/contract_risk/thresholds.py) supports severity-weighted decisions. The [ROI model](src/contract_risk/roi.py) estimates savings from assumptions about review time, volume and cost. Those estimates are hypothetical.
+Select **Load sample** and **Analyse contract**. The included sample produces 11 flagged clauses out of 20. Open the [additional filing checks](external_checks.md) for observed errors. Gradio processes text on the machine hosting the app. Avoid submitting confidential documents to shared instances.
+
+To regenerate the weights from the original ZIP, install the benchmark dependencies and run `python export_demo_svm.py data.zip`. Only the training split is read. The LoRA experiments remain available separately through `python -m contract_risk.cli` with `PYTHONPATH=src` and the dependencies in `requirements.txt`.
 
 ## Risk labels
 
