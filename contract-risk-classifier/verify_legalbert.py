@@ -18,7 +18,12 @@ from transformers import set_seed
 from contract_risk.data_prep import load_splits
 from contract_risk.evaluate import predict_split
 from contract_risk.inference import ContractRiskAnalyzer
-from contract_risk.labels import LABELS, NUM_LABELS
+from contract_risk.labels import (
+    ID2LABEL,
+    LABEL2ID,
+    LABELS,
+    NUM_LABELS,
+)
 from contract_risk.metrics import labels_matrix
 from contract_risk.modeling import (
     ModelConfig,
@@ -41,8 +46,19 @@ logging.basicConfig(
 
 log = logging.getLogger(__name__)
 
-BASE_MODEL = "nlpaueb/legal-bert-base-uncased"
+
+# Legal-BERT checkpoint configuration
+
+MODEL_REPOSITORY = "nlpaueb/legal-bert-base-uncased"
+
+MODEL_REVISION = (
+    "418b58a010be042386a2ad50f350a9881ef3c578"
+)
+
+BASE_MODEL = "models/legalbert-base"
+
 SEED = 42
+
 
 CONFIGURATIONS = [
     {
@@ -74,7 +90,11 @@ CONFIGURATIONS = [
 
 def save_json(data, path):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     def convert(value):
         if isinstance(value, np.ndarray):
@@ -86,7 +106,9 @@ def save_json(data, path):
         if isinstance(value, Path):
             return str(value)
 
-        raise TypeError(f"Unsupported type: {type(value)}")
+        raise TypeError(
+            f"Unsupported type: {type(value)}"
+        )
 
     path.write_text(
         json.dumps(
@@ -106,6 +128,172 @@ def release_memory():
         torch.cuda.empty_cache()
 
 
+# Download the SafeTensors conversion of Legal-BERT.
+
+def download_legalbert():
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoTokenizer
+
+    model_dir = Path(BASE_MODEL)
+
+    model_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    log.info("Preparing Legal-BERT checkpoint.")
+    log.info("Repository: %s", MODEL_REPOSITORY)
+    log.info("Revision: %s", MODEL_REVISION)
+
+    snapshot_download(
+        repo_id=MODEL_REPOSITORY,
+        revision=MODEL_REVISION,
+        local_dir=str(model_dir),
+        allow_patterns=[
+            "config.json",
+            "model.safetensors",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "tokenizer.json",
+            "vocab.txt",
+        ],
+    )
+
+    required = [
+        "config.json",
+        "model.safetensors",
+        "vocab.txt",
+    ]
+
+    files = {}
+
+    for filename in required:
+        path = model_dir / filename
+
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Missing Legal-BERT file: {path}"
+            )
+
+        if path.stat().st_size == 0:
+            raise ValueError(
+                f"Empty Legal-BERT file: {path}"
+            )
+
+        size_mb = path.stat().st_size / (1024 * 1024)
+
+        files[filename] = round(size_mb, 4)
+
+        log.info(
+            "Verified %s (%.2f MB)",
+            filename,
+            size_mb,
+        )
+
+    weights_path = model_dir / "model.safetensors"
+
+    # Inspect the checkpoint without loading pickle files.
+
+    with safe_open(
+        str(weights_path),
+        framework="pt",
+        device="cpu",
+    ) as weights:
+        tensors = list(weights.keys())
+
+        if not tensors:
+            raise RuntimeError(
+                "Legal-BERT checkpoint contains no tensors."
+            )
+
+        if not any("encoder.layer" in key for key in tensors):
+            raise RuntimeError(
+                "Legal-BERT encoder weights were not found."
+            )
+
+        log.info(
+            "Verified %d SafeTensors entries.",
+            len(tensors),
+        )
+
+    config = AutoConfig.from_pretrained(
+        str(model_dir),
+        local_files_only=True,
+    )
+
+    if config.model_type != "bert":
+        raise ValueError(
+            f"Unexpected model architecture: {config.model_type}"
+        )
+
+    # Configure the classifier for the contract risk taxonomy.
+
+    config.num_labels = NUM_LABELS
+
+    config.id2label = {
+        index: label
+        for index, label in enumerate(LABELS)
+    }
+
+    config.label2id = {
+        label: index
+        for index, label in enumerate(LABELS)
+    }
+
+    config.problem_type = "multi_label_classification"
+
+    config.save_pretrained(str(model_dir))
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(model_dir),
+        local_files_only=True,
+    )
+
+    tokenizer.save_pretrained(str(model_dir))
+
+    log.info("Legal-BERT checkpoint prepared successfully.")
+    log.info("Model type: %s", config.model_type)
+    log.info("Hidden size: %d", config.hidden_size)
+    log.info(
+        "Transformer layers: %d",
+        config.num_hidden_layers,
+    )
+    log.info(
+        "Attention heads: %d",
+        config.num_attention_heads,
+    )
+    log.info(
+        "Maximum positions: %d",
+        config.max_position_embeddings,
+    )
+    log.info("Classification labels: %d", config.num_labels)
+
+    report = {
+        "repository": MODEL_REPOSITORY,
+        "revision": MODEL_REVISION,
+        "local_directory": str(model_dir),
+        "checkpoint_format": "safetensors",
+        "tensor_count": len(tensors),
+        "model_type": config.model_type,
+        "hidden_size": config.hidden_size,
+        "transformer_layers": config.num_hidden_layers,
+        "attention_heads": config.num_attention_heads,
+        "maximum_positions": config.max_position_embeddings,
+        "num_labels": config.num_labels,
+        "vocabulary_size": len(tokenizer),
+        "files_mb": files,
+    }
+
+    del tokenizer, config
+
+    release_memory()
+
+    return report
+
+
+# Dataset verification
+
 def verify_dataset(splits):
     expected = {
         "train": (9241, 327),
@@ -118,7 +306,9 @@ def verify_dataset(splits):
 
     for name, (samples, contract_count) in expected.items():
         if name not in splits:
-            raise ValueError(f"Missing dataset split: {name}")
+            raise ValueError(
+                f"Missing dataset split: {name}"
+            )
 
         df = splits[name]
 
@@ -129,16 +319,23 @@ def verify_dataset(splits):
             )
 
         if "contract_id" not in df.columns:
-            raise ValueError(f"Missing contract IDs in {name}")
+            raise ValueError(
+                f"Missing contract IDs in {name}"
+            )
 
         if df["contract_id"].isna().any():
-            raise ValueError(f"Invalid contract IDs in {name}")
+            raise ValueError(
+                f"Invalid contract IDs in {name}"
+            )
 
-        ids = set(df["contract_id"].astype(str))
+        ids = set(
+            df["contract_id"].astype(str)
+        )
 
         if len(ids) != contract_count:
             raise ValueError(
-                f"Unexpected contract count in {name}: {len(ids)}"
+                f"Unexpected contract count in {name}: "
+                f"{len(ids)}"
             )
 
         contracts[name] = ids
@@ -172,20 +369,39 @@ def verify_dataset(splits):
         "validation": splits["validation"],
     })
 
+    total_samples = sum(
+        row["samples"]
+        for row in report.values()
+    )
+
+    if total_samples != 12000:
+        raise ValueError(
+            f"Expected 12000 samples, received {total_samples}"
+        )
+
+    log.info(
+        "Complete dataset verified: %d samples",
+        total_samples,
+    )
+
     return report
 
 
+# Model configuration
+
 def create_model_config(configuration, max_length):
-    targets = (
-        ("query", "value")
-        if configuration["attention"] == "qv"
-        else (
+    if configuration["attention"] == "qv":
+        targets = (
+            "query",
+            "value",
+        )
+    else:
+        targets = (
             "attention.self.query",
             "attention.self.key",
             "attention.self.value",
             "attention.output.dense",
         )
-    )
 
     kwargs = {
         "base_model": BASE_MODEL,
@@ -204,6 +420,8 @@ def create_model_config(configuration, max_length):
     return ModelConfig(**kwargs)
 
 
+# Tokenization analysis
+
 def inspect_tokenization(tokenizer, train_df):
     sample = train_df.sample(
         n=min(1000, len(train_df)),
@@ -216,19 +434,26 @@ def inspect_tokenization(tokenizer, train_df):
         texts,
         truncation=False,
         padding=False,
-        return_length=True,
         verbose=False,
     )
 
-    lengths = np.asarray(
-        [len(ids) for ids in encoded["input_ids"]]
-    )
+    lengths = np.asarray([
+        len(ids)
+        for ids in encoded["input_ids"]
+    ])
+
+    if len(lengths) == 0:
+        raise RuntimeError(
+            "Tokenizer returned no sequences."
+        )
 
     report = {
         "sample_size": len(lengths),
         "mean_tokens": float(lengths.mean()),
         "median_tokens": float(np.median(lengths)),
-        "p95_tokens": float(np.percentile(lengths, 95)),
+        "p95_tokens": float(
+            np.percentile(lengths, 95)
+        ),
         "maximum_tokens": int(lengths.max()),
         "above_256_pct": float(
             100 * np.mean(lengths > 256)
@@ -247,7 +472,13 @@ def inspect_tokenization(tokenizer, train_df):
     return report
 
 
-def verify_architecture(configuration, train_df, max_length):
+# LoRA architecture verification
+
+def verify_architecture(
+    configuration,
+    train_df,
+    max_length,
+):
     set_seed(SEED)
 
     cfg = create_model_config(
@@ -255,7 +486,10 @@ def verify_architecture(configuration, train_df, max_length):
         max_length,
     )
 
-    log.info("Checking %s", configuration["name"])
+    log.info(
+        "Checking %s",
+        configuration["name"],
+    )
 
     tokenizer, model = build_model(cfg)
 
@@ -273,10 +507,14 @@ def verify_architecture(configuration, train_df, max_length):
         )
 
     if base.config.num_labels != NUM_LABELS:
-        raise ValueError("Incorrect classification output size.")
+        raise ValueError(
+            "Incorrect classification output size."
+        )
 
     if max_length > base.config.max_position_embeddings:
-        raise ValueError("Maximum sequence length exceeds model limit.")
+        raise ValueError(
+            "Maximum sequence length exceeds model limit."
+        )
 
     adapter_modules = [
         name
@@ -286,10 +524,14 @@ def verify_architecture(configuration, train_df, max_length):
     ]
 
     projections = (
-        2 if configuration["attention"] == "qv" else 4
+        2
+        if configuration["attention"] == "qv"
+        else 4
     )
 
-    expected_layers = transformer_layers * projections
+    expected_layers = (
+        transformer_layers * projections
+    )
 
     expected_parameters = (
         expected_layers
@@ -311,7 +553,9 @@ def verify_architecture(configuration, train_df, max_length):
         )
 
     if summary["frozen_parameters"] <= 0:
-        raise RuntimeError("Base model was not frozen.")
+        raise RuntimeError(
+            "Base model was not frozen."
+        )
 
     classifier_parameters = sum(
         parameter.numel()
@@ -321,7 +565,9 @@ def verify_architecture(configuration, train_df, max_length):
     )
 
     if classifier_parameters <= 0:
-        raise RuntimeError("Classification head is frozen.")
+        raise RuntimeError(
+            "Classification head is frozen."
+        )
 
     invalid_trainable = [
         name
@@ -333,7 +579,8 @@ def verify_architecture(configuration, train_df, max_length):
 
     if invalid_trainable:
         raise RuntimeError(
-            f"Unexpected trainable parameters: {invalid_trainable}"
+            f"Unexpected trainable parameters: "
+            f"{invalid_trainable}"
         )
 
     sample = train_df.sample(
@@ -370,15 +617,28 @@ def verify_architecture(configuration, train_df, max_length):
         )
 
     if not torch.isfinite(outputs.logits).all():
-        raise RuntimeError("Invalid output logits.")
+        raise RuntimeError(
+            "Invalid output logits."
+        )
+
+    if outputs.loss is None:
+        raise RuntimeError(
+            "Classification loss was not calculated."
+        )
 
     if not torch.isfinite(outputs.loss):
-        raise RuntimeError("Invalid classification loss.")
+        raise RuntimeError(
+            "Invalid classification loss."
+        )
 
-    probabilities = torch.sigmoid(outputs.logits)
+    probabilities = torch.sigmoid(
+        outputs.logits
+    )
 
     if not torch.isfinite(probabilities).all():
-        raise RuntimeError("Invalid classification scores.")
+        raise RuntimeError(
+            "Invalid classification scores."
+        )
 
     tokenizer_stats = inspect_tokenization(
         tokenizer,
@@ -388,11 +648,14 @@ def verify_architecture(configuration, train_df, max_length):
     report = {
         "configuration": configuration["name"],
         "base_model": cfg.base_model,
+        "model_repository": MODEL_REPOSITORY,
         "model_type": base.config.model_type,
         "hidden_size": hidden_size,
         "transformer_layers": transformer_layers,
         "attention_heads": attention_heads,
-        "maximum_positions": base.config.max_position_embeddings,
+        "maximum_positions": (
+            base.config.max_position_embeddings
+        ),
         "rank": cfg.lora_r,
         "alpha": cfg.lora_alpha,
         "dropout": cfg.lora_dropout,
@@ -408,9 +671,22 @@ def verify_architecture(configuration, train_df, max_length):
     }
 
     log.info(
-        "%s verified: %d trainable parameters, %.4f%% trainable",
+        "%s verified successfully.",
         configuration["name"],
-        summary["trainable_parameters"],
+    )
+
+    log.info(
+        "Trainable parameters: %s",
+        f"{summary['trainable_parameters']:,}",
+    )
+
+    log.info(
+        "Total parameters: %s",
+        f"{summary['total_parameters']:,}",
+    )
+
+    log.info(
+        "Trainable percentage: %.4f%%",
         summary["trainable_pct"],
     )
 
@@ -422,9 +698,13 @@ def verify_architecture(configuration, train_df, max_length):
     return report
 
 
+# Select a small training sample with positive label coverage.
+
 def select_training_sample(df, size):
     if size > len(df):
-        raise ValueError("Requested sample exceeds dataset size.")
+        raise ValueError(
+            "Requested sample exceeds dataset size."
+        )
 
     y = labels_matrix(df)
 
@@ -432,9 +712,10 @@ def select_training_sample(df, size):
 
     selected = set()
 
-    # Include positive examples from each available category.
     for column in range(NUM_LABELS):
-        indices = np.flatnonzero(y[:, column] == 1)
+        indices = np.flatnonzero(
+            y[:, column] == 1
+        )
 
         if len(indices) > 0:
             chosen = rng.choice(
@@ -443,7 +724,9 @@ def select_training_sample(df, size):
                 replace=False,
             )
 
-            selected.update(chosen.tolist())
+            selected.update(
+                chosen.tolist()
+            )
 
     if len(selected) > size:
         raise ValueError(
@@ -452,7 +735,10 @@ def select_training_sample(df, size):
 
     remaining = np.setdiff1d(
         np.arange(len(df)),
-        np.asarray(sorted(selected), dtype=int),
+        np.asarray(
+            sorted(selected),
+            dtype=int,
+        ),
     )
 
     extra = rng.choice(
@@ -461,24 +747,42 @@ def select_training_sample(df, size):
         replace=False,
     )
 
-    selected.update(extra.tolist())
+    selected.update(
+        extra.tolist()
+    )
 
-    indices = np.asarray(sorted(selected))
+    indices = np.asarray(
+        sorted(selected)
+    )
+
     rng.shuffle(indices)
 
-    return df.iloc[indices].reset_index(drop=True)
+    return df.iloc[indices].reset_index(
+        drop=True
+    )
 
 
-def verify_training(splits, out_dir, max_length):
+# Training and checkpoint compatibility
+
+def verify_training(
+    splits,
+    out_dir,
+    max_length,
+):
     from peft import PeftModel
+
     from transformers import (
         AutoModelForSequenceClassification,
         AutoTokenizer,
     )
 
-    from contract_risk.labels import ID2LABEL, LABEL2ID
+    from safetensors.torch import load_file
 
-    log.info("Starting Legal-BERT training compatibility test.")
+    log.info(
+        "Starting Legal-BERT training compatibility test."
+    )
+
+    set_seed(SEED)
 
     configuration = CONFIGURATIONS[1]
 
@@ -492,10 +796,10 @@ def verify_training(splits, out_dir, max_length):
         64,
     )
 
-    validation_sample = splits["validation"].sample(
-        n=32,
-        random_state=SEED,
-    ).reset_index(drop=True)
+    validation_sample = select_training_sample(
+        splits["validation"],
+        32,
+    )
 
     sample_splits = {
         "train": train_sample,
@@ -548,10 +852,20 @@ def verify_training(splits, out_dir, max_length):
     for filename in required:
         path = adapter_dir / filename
 
-        if not path.is_file() or path.stat().st_size == 0:
+        if not path.is_file():
             raise FileNotFoundError(
                 f"Missing training output: {path}"
             )
+
+        if path.stat().st_size == 0:
+            raise RuntimeError(
+                f"Empty training output: {path}"
+            )
+
+        log.info(
+            "Verified training output: %s",
+            filename,
+        )
 
     metadata = json.loads(
         (adapter_dir / "run_metadata.json").read_text(
@@ -560,21 +874,45 @@ def verify_training(splits, out_dir, max_length):
     )
 
     if not metadata.get("best_checkpoint"):
-        raise RuntimeError("No best checkpoint selected.")
+        raise RuntimeError(
+            "No best checkpoint selected."
+        )
 
-    if not Path(metadata["best_checkpoint"]).is_dir():
-        raise RuntimeError("Best checkpoint directory missing.")
+    best_checkpoint = Path(
+        metadata["best_checkpoint"]
+    )
+
+    if not best_checkpoint.is_dir():
+        raise RuntimeError(
+            "Best checkpoint directory missing."
+        )
 
     if "eval_loss" not in metrics:
-        raise RuntimeError("Validation loss missing.")
+        raise RuntimeError(
+            "Validation loss missing."
+        )
 
     if not np.isfinite(metrics["eval_loss"]):
-        raise RuntimeError("Invalid validation loss.")
+        raise RuntimeError(
+            "Invalid validation loss."
+        )
 
-    from safetensors.torch import load_file
+    optimizer_steps = metadata.get(
+        "optimizer_steps"
+    )
+
+    if optimizer_steps is not None:
+        if optimizer_steps <= 0:
+            raise RuntimeError(
+                "No optimizer steps completed."
+            )
+
+    # Inspect the saved LoRA tensors.
 
     adapter_weights = load_file(
-        str(adapter_dir / "adapter_model.safetensors")
+        str(
+            adapter_dir / "adapter_model.safetensors"
+        )
     )
 
     lora_b = {
@@ -584,15 +922,21 @@ def verify_training(splits, out_dir, max_length):
     }
 
     if not lora_b:
-        raise RuntimeError("Missing LoRA B matrices.")
+        raise RuntimeError(
+            "Missing LoRA B matrices."
+        )
 
     updated = sum(
-        int(torch.count_nonzero(tensor).item() > 0)
+        int(
+            torch.count_nonzero(tensor).item() > 0
+        )
         for tensor in lora_b.values()
     )
 
     if updated == 0:
-        raise RuntimeError("No LoRA B matrices were updated.")
+        raise RuntimeError(
+            "No LoRA B matrices were updated."
+        )
 
     for name, tensor in adapter_weights.items():
         if not torch.isfinite(tensor).all():
@@ -600,27 +944,42 @@ def verify_training(splits, out_dir, max_length):
                 f"Invalid saved parameter: {name}"
             )
 
+    log.info(
+        "Updated LoRA B matrices: %d",
+        updated,
+    )
+
     del adapter_weights, lora_b
 
     release_memory()
 
-    log.info("Verifying direct PEFT adapter reload.")
+    # Reload the trained adapter using the local SafeTensors model.
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        str(adapter_dir)
+    log.info(
+        "Verifying direct PEFT adapter reload."
     )
 
-    base_model = AutoModelForSequenceClassification.from_pretrained(
-        BASE_MODEL,
-        num_labels=NUM_LABELS,
-        problem_type="multi_label_classification",
-        id2label=ID2LABEL,
-        label2id=LABEL2ID,
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(adapter_dir),
+        local_files_only=True,
+    )
+
+    base_model = (
+        AutoModelForSequenceClassification.from_pretrained(
+            BASE_MODEL,
+            local_files_only=True,
+            use_safetensors=True,
+            num_labels=NUM_LABELS,
+            problem_type="multi_label_classification",
+            id2label=ID2LABEL,
+            label2id=LABEL2ID,
+        )
     )
 
     reloaded_model = PeftModel.from_pretrained(
         base_model,
         str(adapter_dir),
+        is_trainable=False,
     )
 
     reloaded_model.eval()
@@ -636,19 +995,32 @@ def verify_training(splits, out_dir, max_length):
     )
 
     with torch.inference_mode():
+        outputs = reloaded_model(**inputs)
+
         direct_scores = torch.sigmoid(
-            reloaded_model(**inputs).logits
+            outputs.logits
         ).cpu().numpy()
 
     if direct_scores.shape != (8, NUM_LABELS):
-        raise RuntimeError("Invalid PEFT inference output.")
+        raise RuntimeError(
+            "Invalid PEFT inference output."
+        )
+
+    if not np.isfinite(direct_scores).all():
+        raise RuntimeError(
+            "Non-finite PEFT inference scores."
+        )
 
     del reloaded_model, base_model
-    del inputs, tokenizer
+    del inputs, tokenizer, outputs
 
     release_memory()
 
-    log.info("Verifying project inference compatibility.")
+    # Verify compatibility with the project's inference class.
+
+    log.info(
+        "Verifying project inference compatibility."
+    )
 
     analyzer = ContractRiskAnalyzer.from_pretrained(
         str(adapter_dir)
@@ -668,16 +1040,39 @@ def verify_training(splits, out_dir, max_length):
         )
 
     if not np.isfinite(project_scores).all():
-        raise RuntimeError("Invalid project inference values.")
+        raise RuntimeError(
+            "Invalid project inference values."
+        )
+
+    if np.any(project_scores < 0):
+        raise RuntimeError(
+            "Negative prediction probabilities."
+        )
+
+    if np.any(project_scores > 1):
+        raise RuntimeError(
+            "Prediction probabilities exceed one."
+        )
 
     difference = float(
-        np.max(np.abs(direct_scores - project_scores))
+        np.max(
+            np.abs(
+                direct_scores - project_scores
+            )
+        )
+    )
+
+    log.info(
+        "Maximum inference difference: %.8f",
+        difference,
     )
 
     if difference > 0.001:
         raise RuntimeError(
             "Project inference differs from direct PEFT inference. "
-            f"Maximum absolute difference: {difference:.6f}"
+            f"Maximum absolute difference: {difference:.6f}. "
+            "Check the base model, tokenizer, sequence length, "
+            "and saved classification layers."
         )
 
     del analyzer
@@ -691,8 +1086,8 @@ def verify_training(splits, out_dir, max_length):
         "validation_samples": len(validation_sample),
         "training_seconds": round(elapsed, 2),
         "validation_loss": float(metrics["eval_loss"]),
-        "optimizer_steps": metadata.get("optimizer_steps"),
-        "best_checkpoint": metadata["best_checkpoint"],
+        "optimizer_steps": optimizer_steps,
+        "best_checkpoint": str(best_checkpoint),
         "updated_lora_b_matrices": updated,
         "checkpoint_selection": "passed",
         "adapter_saving": "passed",
@@ -702,9 +1097,24 @@ def verify_training(splits, out_dir, max_length):
     }
 
 
+# GitHub Actions report
+
 def generate_report(report, out_dir):
+    checkpoint = report["checkpoint"]
+
     lines = [
         "# Legal-BERT Compatibility Verification",
+        "",
+        "## Pretrained checkpoint",
+        "",
+        "| Setting | Value |",
+        "|---|---|",
+        f"| Repository | {MODEL_REPOSITORY} |",
+        f"| Revision | {MODEL_REVISION} |",
+        "| Checkpoint format | SafeTensors |",
+        f"| Weight tensors | {checkpoint['tensor_count']:,} |",
+        f"| Classification labels | {checkpoint['num_labels']} |",
+        "| Checkpoint validation | Passed |",
         "",
         "## Dataset verification",
         "",
@@ -732,7 +1142,7 @@ def generate_report(report, out_dir):
     lines.extend([
         "| Setting | Value |",
         "|---|---:|",
-        f"| Base model | {BASE_MODEL} |",
+        f"| Base model | {MODEL_REPOSITORY} |",
         f"| Hidden size | {architecture['hidden_size']} |",
         f"| Transformer layers | {architecture['transformer_layers']} |",
         f"| Attention heads | {architecture['attention_heads']} |",
@@ -819,8 +1229,11 @@ def generate_report(report, out_dir):
         "",
         "- ✅ Expanded dataset verified",
         "- ✅ Contract separation verified",
+        "- ✅ SafeTensors checkpoint downloaded",
+        "- ✅ Pretrained weights inspected",
         "- ✅ Legal-BERT tokenizer loaded",
         "- ✅ Legal-BERT model loaded",
+        "- ✅ Ten-label classification configured",
         "- ✅ Four LoRA architectures initialized",
         "- ✅ Attention projections verified",
         "- ✅ Adapter parameter counts verified",
@@ -848,7 +1261,9 @@ def generate_report(report, out_dir):
         encoding="utf-8",
     )
 
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    summary_path = os.environ.get(
+        "GITHUB_STEP_SUMMARY"
+    )
 
     if summary_path:
         with open(
@@ -860,6 +1275,8 @@ def generate_report(report, out_dir):
 
     print(markdown)
 
+
+# Main verification pipeline
 
 def main():
     parser = argparse.ArgumentParser(
@@ -892,96 +1309,192 @@ def main():
     set_seed(SEED)
 
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    out_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     started = time.perf_counter()
 
-    log.info("Loading expanded CUAD dataset.")
-
-    splits = load_splits(args.data_dir)
-
-    dataset = verify_dataset(splits)
-
-    train_df = splits["train"]
-
-    y_train = labels_matrix(train_df)
-
-    positive_counts = {
-        label: int(count)
-        for label, count in zip(
-            LABELS,
-            y_train.sum(axis=0),
-        )
-    }
-
-    weights = compute_pos_weights(
-        train_df,
-        max_weight=8.0,
-    )
-
-    if not np.isfinite(weights).all():
-        raise RuntimeError("Invalid training class weights.")
-
-    if np.any(weights < 1) or np.any(weights > 8):
-        raise RuntimeError("Class weights outside expected range.")
-
-    positive_weights = {
-        label: float(weight)
-        for label, weight in zip(LABELS, weights)
-    }
-
     report = {
         "base_model": BASE_MODEL,
+        "model_repository": MODEL_REPOSITORY,
+        "model_revision": MODEL_REVISION,
         "seed": SEED,
         "max_length": args.max_length,
-        "environment": environment_report(),
-        "dataset": dataset,
-        "positive_counts": positive_counts,
-        "positive_weights": positive_weights,
         "architectures": [],
         "test_predictions_generated": False,
+        "status": "started",
     }
 
-    save_json(
-        report,
-        out_dir / "verification_progress.json",
+    progress_path = (
+        out_dir / "verification_progress.json"
     )
 
-    for configuration in CONFIGURATIONS:
-        architecture = verify_architecture(
-            configuration,
+    save_json(report, progress_path)
+
+    try:
+        log.info("Checking training environment.")
+
+        report["environment"] = environment_report()
+
+        report["stage"] = "dataset_verification"
+
+        log.info("Loading expanded CUAD dataset.")
+
+        splits = load_splits(args.data_dir)
+
+        dataset = verify_dataset(splits)
+
+        report["dataset"] = dataset
+
+        train_df = splits["train"]
+
+        y_train = labels_matrix(train_df)
+
+        positive_counts = {
+            label: int(count)
+            for label, count in zip(
+                LABELS,
+                y_train.sum(axis=0),
+            )
+        }
+
+        weights = compute_pos_weights(
             train_df,
+            max_weight=8.0,
+        )
+
+        if not np.isfinite(weights).all():
+            raise RuntimeError(
+                "Invalid training class weights."
+            )
+
+        if np.any(weights < 1) or np.any(weights > 8):
+            raise RuntimeError(
+                "Class weights outside expected range."
+            )
+
+        positive_weights = {
+            label: float(weight)
+            for label, weight in zip(
+                LABELS,
+                weights,
+            )
+        }
+
+        report["positive_counts"] = positive_counts
+        report["positive_weights"] = positive_weights
+
+        save_json(report, progress_path)
+
+        # Download the pinned SafeTensors checkpoint.
+
+        report["stage"] = "checkpoint_download"
+
+        log.info(
+            "Preparing Legal-BERT SafeTensors model."
+        )
+
+        report["checkpoint"] = download_legalbert()
+
+        save_json(report, progress_path)
+
+        # Verify all four adapter configurations.
+
+        for configuration in CONFIGURATIONS:
+            report["stage"] = configuration["name"]
+
+            save_json(report, progress_path)
+
+            architecture = verify_architecture(
+                configuration,
+                train_df,
+                args.max_length,
+            )
+
+            report["architectures"].append(
+                architecture
+            )
+
+            save_json(report, progress_path)
+
+        if len(report["architectures"]) != 4:
+            raise RuntimeError(
+                "Incomplete architecture verification."
+            )
+
+        # Perform the small training and inference test.
+
+        report["stage"] = "training_compatibility"
+
+        save_json(report, progress_path)
+
+        report["training"] = verify_training(
+            splits,
+            out_dir,
             args.max_length,
         )
 
-        report["architectures"].append(architecture)
+        report["total_seconds"] = round(
+            time.perf_counter() - started,
+            2,
+        )
+
+        report["status"] = "passed"
+        report["stage"] = "completed"
 
         save_json(
             report,
-            out_dir / "verification_progress.json",
+            out_dir / "legalbert_verification.json",
         )
 
-    report["training"] = verify_training(
-        splits,
-        out_dir,
-        args.max_length,
-    )
+        save_json(
+            report,
+            progress_path,
+        )
 
-    report["total_seconds"] = round(
-        time.perf_counter() - started,
-        2,
-    )
+        generate_report(
+            report,
+            out_dir,
+        )
 
-    report["status"] = "passed"
+        log.info(
+            "Legal-BERT verification completed successfully."
+        )
 
-    save_json(
-        report,
-        out_dir / "legalbert_verification.json",
-    )
+        log.info(
+            "Total verification time: %.2f seconds",
+            report["total_seconds"],
+        )
 
-    generate_report(report, out_dir)
+    except Exception as error:
+        report["status"] = "failed"
 
-    log.info("Legal-BERT verification completed successfully.")
+        report["error_type"] = type(error).__name__
+
+        report["error_message"] = str(error)
+
+        report["total_seconds"] = round(
+            time.perf_counter() - started,
+            2,
+        )
+
+        save_json(
+            report,
+            progress_path,
+        )
+
+        log.exception(
+            "Legal-BERT verification failed during %s",
+            report.get("stage", "initialization"),
+        )
+
+        raise
+
+    finally:
+        release_memory()
 
 
 if __name__ == "__main__":
