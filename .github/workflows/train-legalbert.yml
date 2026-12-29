@@ -1,0 +1,299 @@
+name: Train LegalBERT LoRA
+
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: "Maximum training epochs"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "6"
+
+      dataset_run_id:
+        description: "Expanded CUAD dataset workflow run ID"
+        required: true
+        default: "52369387758"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  train-legalbert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        working-directory: contract-risk-classifier
+
+    env:
+      PYTHONPATH: src
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      EPOCHS: ${{ inputs.epochs }}
+      DATASET_RUN_ID: ${{ inputs.dataset_run_id }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: contract-risk-classifier/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+
+          python -m pip install \
+            "torch>=2.6,<3.0" \
+            --index-url https://download.pytorch.org/whl/cpu
+
+          python -m pip install -r requirements.txt
+
+          python -m pip install \
+            safetensors \
+            sentencepiece \
+            huggingface_hub
+
+      - name: Check Python environment
+        run: |
+          python - <<'PY'
+          import torch
+          import transformers
+          import peft
+          import datasets
+          import sklearn
+          import numpy
+          import pandas
+          import safetensors
+
+          print("PyTorch:", torch.__version__)
+          print("Transformers:", transformers.__version__)
+          print("PEFT:", peft.__version__)
+          print("Datasets:", datasets.__version__)
+          print("Scikit-learn:", sklearn.__version__)
+          print("NumPy:", numpy.__version__)
+          print("Pandas:", pandas.__version__)
+          print("SafeTensors:", safetensors.__version__)
+          print("CUDA available:", torch.cuda.is_available())
+          print("CPU threads:", torch.get_num_threads())
+          PY
+
+      - name: Download expanded CUAD dataset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/expanded
+
+          gh run download "$DATASET_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name expanded-cuad-dataset \
+            --dir data/expanded
+
+          echo "Downloaded dataset files"
+          find data/expanded -type f
+
+      - name: Verify expanded dataset
+        run: |
+          python - <<'PY'
+          from contract_risk.data_prep import load_splits
+          from contract_risk.labels import LABELS
+
+          splits = load_splits("data/expanded")
+
+          expected = {
+              "train": 9241,
+              "validation": 1418,
+              "test": 1341,
+          }
+
+          ids = {}
+          total = 0
+
+          for name, expected_count in expected.items():
+              df = splits[name]
+
+              assert len(df) == expected_count, (
+                  f"Unexpected {name} size: {len(df)}"
+              )
+
+              assert "text" in df.columns
+              assert "labels" in df.columns
+              assert "contract_id" in df.columns
+
+              assert not df["text"].isna().any()
+              assert not df["contract_id"].isna().any()
+
+              for label in LABELS:
+                  assert label in df.columns
+
+              ids[name] = set(
+                  df["contract_id"].astype(str)
+              )
+
+              total += len(df)
+
+              print(
+                  f"{name}: {len(df):,} samples, "
+                  f"{len(ids[name])} contracts"
+              )
+
+          assert total == 12000
+
+          assert ids["train"].isdisjoint(ids["validation"])
+          assert ids["train"].isdisjoint(ids["test"])
+          assert ids["validation"].isdisjoint(ids["test"])
+
+          print("Total samples:", total)
+          print("Risk categories:", len(LABELS))
+          print("Dataset verification passed.")
+          PY
+
+      - name: Verify training script imports
+        run: |
+          python -m py_compile train_legalbert.py
+          python -m py_compile verify_legalbert.py
+
+          python train_legalbert.py --help
+
+      - name: Prepare training directories
+        run: |
+          mkdir -p models/legalbert-qv16
+          mkdir -p checkpoints/legalbert-qv16
+          mkdir -p results/legalbert-qv16
+
+          echo "Available disk space"
+          df -h
+
+          echo "Available memory"
+          free -h
+
+      - name: Fine-tune LegalBERT with LoRA
+        timeout-minutes: 310
+        run: |
+          set -o pipefail
+
+          python -u train_legalbert.py \
+            --data-dir data/expanded \
+            --output-dir models/legalbert-qv16 \
+            --checkpoint-dir checkpoints/legalbert-qv16 \
+            --results-dir results/legalbert-qv16 \
+            --epochs "$EPOCHS" \
+            --learning-rate 0.0002 \
+            --max-length 384 \
+            --batch-size 4 \
+            --eval-batch-size 8 \
+            --gradient-accumulation-steps 8 \
+            --weight-decay 0.01 \
+            --warmup-fraction 0.06 \
+            --max-pos-weight 8.0 \
+            --save-steps 100 \
+            --patience 3 \
+            --num-workers 0 \
+            --seed 42 \
+            2>&1 | tee results/legalbert-qv16/training.log
+
+      - name: Display training results
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path(
+              "results/legalbert-qv16/training_summary.json"
+          )
+
+          results = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          metrics = results["validation_results"]
+
+          print("\nLegalBERT training results")
+          print("-" * 50)
+
+          print(
+              "Dataset samples:",
+              f"{results['dataset_samples']:,}"
+          )
+
+          print(
+              "Trainable parameters:",
+              f"{results['trainable_parameters']:,}"
+          )
+
+          print(
+              "Total parameters:",
+              f"{results['total_parameters']:,}"
+          )
+
+          print(
+              "Trainable percentage:",
+              f"{results['trainable_pct']:.4f}%"
+          )
+
+          print(
+              "Validation macro F1:",
+              f"{metrics['f1_macro']:.4f}"
+          )
+
+          print(
+              "Validation micro F1:",
+              f"{metrics['f1_micro']:.4f}"
+          )
+
+          print(
+              "Training time:",
+              f"{results['training_seconds'] / 60:.2f} minutes"
+          )
+
+          print(
+              "Test evaluated:",
+              results["test_evaluated"]
+          )
+          PY
+
+      - name: Upload trained LegalBERT adapter
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: legalbert-lora-adapter
+          path: contract-risk-classifier/models/legalbert-qv16/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload training results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: legalbert-training-results
+          path: contract-risk-classifier/results/legalbert-qv16/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload training checkpoints
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: legalbert-training-checkpoints
+          path: contract-risk-classifier/checkpoints/legalbert-qv16/
+          retention-days: 14
+          if-no-files-found: warn
